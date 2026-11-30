@@ -333,7 +333,7 @@ fn show(ui: &Rc<Ui>, base: Profile, is_new: bool, ifs: Interfaces) {
                 }
                 None => "not present right now".into(),
             };
-            row.set_subtitle(&glib::markup_escape_text(&text));
+            row.set_subtitle(&text);
         }
     };
     describe(&iface);

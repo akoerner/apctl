@@ -27,9 +27,16 @@ fn fmt_count(n: u64) -> String {
     }
 }
 
-fn fmt_time(t: u64, step: u64) -> String {
+/// Times of day for spans up to two days, weekday and date beyond that.
+fn fmt_time(t: u64, span: u64) -> String {
     let Ok(dt) = glib::DateTime::from_unix_local(t as i64) else { return String::new() };
-    let f = if step >= 3600 { "%a %d" } else { "%H:%M" };
+    let f = if span > 2 * 86400 { "%a %d" } else { "%H:%M" };
+    dt.format(f).map(|s| s.to_string()).unwrap_or_default()
+}
+
+fn fmt_bucket_start(t: u64, span: u64) -> String {
+    let Ok(dt) = glib::DateTime::from_unix_local(t as i64) else { return String::new() };
+    let f = if span > 2 * 86400 { "%a %d %H:%M" } else { "%H:%M" };
     dt.format(f).map(|s| s.to_string()).unwrap_or_default()
 }
 
@@ -143,7 +150,7 @@ fn draw(area: &gtk::DrawingArea, cr: &cairo::Context, w: i32, h: i32, r: &Metric
     for k in 0..labels {
         let i = k * (n - 1) / (labels - 1).max(1);
         let Some(p) = r.series.get(i) else { continue };
-        let label = fmt_time(p.t, r.step_secs);
+        let label = fmt_time(p.t, r.step_secs * n as u64);
         let ext = cr.text_extents(&label).ok();
         let tw = ext.map_or(0.0, |e| e.width());
         let cx = (CHART_LEFT + (i as f64 + 0.5) * slot - tw / 2.0).clamp(CHART_LEFT - 4.0, w - tw - 2.0);
@@ -294,7 +301,7 @@ pub fn open(ui: &Rc<Ui>) {
         let pct = if pt.total > 0 { pt.blocked as f64 * 100.0 / pt.total as f64 } else { 0.0 };
         tip.set_text(Some(&format!(
             "{} – {}\n{} queries · {} blocked ({pct:.0}%)",
-            fmt_time(pt.t, 60),
+            fmt_bucket_start(pt.t, r.step_secs * r.series.len() as u64),
             fmt_time(pt.t + r.step_secs, 60),
             pt.total,
             pt.blocked

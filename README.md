@@ -1,6 +1,26 @@
 # apctl
 
-Android-style Wi-Fi hotspots for Linux. Run one or more hotspots on the same card that keeps your Wi-Fi connection, and decide per hotspot whether clients get no internet, the uplink, or your WireGuard VPN. Comes with a CLI, a GTK 4 GUI and a tray icon.
+Android-style Wi-Fi hotspots for Linux. Run one or more hotspots on the same card that keeps your Wi-Fi connection, and decide per hotspot whether clients get no internet, the uplink, or your WireGuard VPN. Comes with a GTK 4 GUI, a tray icon and a CLI.
+
+<p align="center">
+  <img src="docs/screenshots/main.png" width="420" alt="Main window: two hotspots running, one expanded to show VPN routing, ad blocking, uplink, connected clients and the QR code and WPS buttons">
+  <img src="docs/screenshots/main-dark.png" width="420" alt="The same window in dark mode">
+</p>
+
+Each hotspot gets a switch, a security rating and an expandable panel with its routing, ad blocking, network details and connected clients (with copy buttons and one-click address reservation). The tray menu offers the same switches, routing and QR codes without opening the window.
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/stats.png" width="400" alt="Ad blocking statistics: totals, a stacked bar chart of allowed and blocked queries over 24 hours, and top blocked domains"><br><sub>Ad blocking statistics</sub></td>
+    <td align="center"><img src="docs/screenshots/adblock.png" width="330" alt="Ad blocking settings: update interval, block lists with switches, allow lists"><br><sub>Block and allow lists</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/editor-network.png" width="400" alt="Profile editor: network name, security mode with a live strength badge, password, WPS"><br><img src="docs/screenshots/editor-radio.png" width="400" alt="Profile editor radio section: the Wi-Fi interface with a badge saying it can share its connection"><br><sub>Profile editor with live security rating and Wi-Fi sharing check</sub></td>
+    <td align="center"><img src="docs/screenshots/qr.png" width="260" alt="QR code dialog with the network name and password and copy buttons"><br><sub>Join by QR code</sub></td>
+  </tr>
+</table>
+
+## Features
 
 - Hotspots run alongside the Wi-Fi client connection on cards that support it (most Intel cards), following the uplink's channel
 - Per-hotspot routing: `local` (no internet), `uplink`, or `vpn`, with a kill switch when the VPN drops
