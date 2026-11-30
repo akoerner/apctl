@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Hotspot
+GenericName=Wi-Fi Hotspot
+Comment=Share your Wi-Fi uplink or VPN through a personal hotspot
+Exec=apctl-gui
+Icon=network-wireless-hotspot-symbolic
+Terminal=false
+Categories=Network;Settings;GTK;
+Keywords=hotspot;access point;tethering;wifi;wireguard;
+StartupNotify=true

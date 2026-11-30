@@ -1,0 +1,14 @@
+[package]
+name = "apctl"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+apctl-common = { version = "0.1.0", path = "../apctl-common" }
+clap = { version = "4.6.10", features = ["derive"] }
+ipnet.workspace = true
+qrcode = { version = "0.14", default-features = false }
+rpassword = "7.5.5"
+serde_json.workspace = true
+toml = "1.2.3"
+zbus = "5"

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Hotspot (tray)
+Exec=apctl-gui --hidden
+Icon=network-wireless-hotspot-symbolic
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

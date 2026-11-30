@@ -1,0 +1,10 @@
+[package]
+name = "apctl-common"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zbus.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ipnet.workspace = true

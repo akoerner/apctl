@@ -1,0 +1,17 @@
+[package]
+name = "apctld"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+apctl-common = { version = "0.1.0", path = "../apctl-common" }
+env_logger = "0.11.12"
+ipnet = { workspace = true, features = ["serde"] }
+libc = "0.2"
+log = "0.4.35"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { version = "1.54.1", features = ["full"] }
+toml = "1.2.3"
+zbus = "5"

@@ -1,0 +1,789 @@
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use apctl_common::{Client, Link, WifiIface};
+use ipnet::Ipv4Net;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+const CMD_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub fn command(prog: &str) -> Command {
+    let mut cmd = Command::new(prog);
+    cmd.env("LC_ALL", "C").stdin(Stdio::null()).kill_on_drop(true);
+    cmd
+}
+
+pub async fn run(prog: &str, args: &[&str]) -> Result<String> {
+    run_input(prog, args, None).await
+}
+
+pub async fn run_input(prog: &str, args: &[&str], input: Option<&str>) -> Result<String> {
+    let mut cmd = command(prog);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn().with_context(|| format!("cannot run {prog} (is it installed?)"))?;
+    if let Some(input) = input {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin.write_all(input.as_bytes()).await?;
+        drop(stdin);
+    }
+    let out = tokio::time::timeout(CMD_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("{prog} {} timed out", args.join(" ")))??;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err.trim();
+        bail!("{prog} {}: {}", args.join(" "), if err.is_empty() { "failed" } else { err });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub async fn run_logged(prog: &str, args: &[&str]) -> bool {
+    match run(prog, args).await {
+        Ok(_) => true,
+        Err(e) => {
+            log::debug!("{e:#}");
+            false
+        }
+    }
+}
+
+pub async fn has_program(prog: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|p| p.join(prog).is_file()))
+        .unwrap_or(false)
+}
+
+pub fn iface_exists(name: &str) -> bool {
+    Path::new("/sys/class/net").join(name).exists()
+}
+
+fn read_sys(path: &str) -> Option<String> {
+    std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+pub fn list_ifaces() -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir("/sys/class/net")
+        .map(|rd| rd.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+pub fn ifindex(name: &str) -> Option<u32> {
+    read_sys(&format!("/sys/class/net/{name}/ifindex"))?.parse().ok()
+}
+
+pub fn phy_of(iface: &str) -> Option<String> {
+    read_sys(&format!("/sys/class/net/{iface}/phy80211/name"))
+}
+
+pub fn mac_of(iface: &str) -> Option<[u8; 6]> {
+    let s = read_sys(&format!("/sys/class/net/{iface}/address"))?;
+    let mut mac = [0u8; 6];
+    let parts: Vec<_> = s.split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    for (i, p) in parts.iter().enumerate() {
+        mac[i] = u8::from_str_radix(p, 16).ok()?;
+    }
+    Some(mac)
+}
+
+/// Some drivers refuse a second interface with the parent's MAC, so derive a
+/// locally administered one that is unique per slot.
+pub fn derive_ap_mac(parent: [u8; 6], slot: u8) -> String {
+    let mut mac = parent;
+    mac[0] = (mac[0] | 0x02) & 0xfe;
+    if mac == parent {
+        mac[0] ^= 0x04;
+    }
+    mac[5] = mac[5].wrapping_add(slot);
+    mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+}
+
+pub fn wifi_ifaces() -> Vec<String> {
+    list_ifaces()
+        .into_iter()
+        .filter(|i| !i.starts_with("apctl") && Path::new(&format!("/sys/class/net/{i}/phy80211")).exists())
+        .collect()
+}
+
+/// Point-to-point style interfaces without a link layer: WireGuard, tun-based VPNs.
+pub fn vpn_ifaces() -> Vec<String> {
+    list_ifaces()
+        .into_iter()
+        .filter(|i| {
+            let uevent = read_sys(&format!("/sys/class/net/{i}/uevent")).unwrap_or_default();
+            uevent.contains("DEVTYPE=wireguard") || read_sys(&format!("/sys/class/net/{i}/type")).as_deref() == Some("65534")
+        })
+        .collect()
+}
+
+pub async fn link(iface: &str) -> Option<Link> {
+    let out = run("iw", &["dev", iface, "link"]).await.ok()?;
+    parse_link(iface, &out)
+}
+
+pub fn parse_link(iface: &str, out: &str) -> Option<Link> {
+    if !out.starts_with("Connected to") {
+        return None;
+    }
+    let mut ssid = None;
+    let mut freq = None;
+    for line in out.lines().map(str::trim) {
+        if let Some(v) = line.strip_prefix("SSID: ") {
+            ssid = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("freq: ") {
+            freq = v.split_whitespace().next().and_then(|f| f.parse::<f64>().ok()).map(|f| f as u32);
+        }
+    }
+    Some(Link { iface: iface.into(), ssid, freq: freq? })
+}
+
+pub async fn wifi_info(iface: &str) -> WifiIface {
+    let phy = phy_of(iface).unwrap_or_default();
+    let info = if phy.is_empty() { String::new() } else { run("iw", &["phy", &phy, "info"]).await.unwrap_or_default() };
+    let (concurrent_ap, max_channels) = parse_combinations(&info);
+    let uplink_freq = link(iface).await.map(|l| l.freq);
+    let ap_freqs = if phy.is_empty() { Vec::new() } else { usable_freqs(&phy).await };
+    WifiIface {
+        name: iface.into(),
+        phy,
+        concurrent_ap,
+        max_channels,
+        ap_supported: parse_ap_supported(&info),
+        connected: uplink_freq.is_some(),
+        uplink_freq,
+        ap_freqs,
+    }
+}
+
+/// "Supported interface modes:" lists "* AP" when the driver can be an access point.
+pub fn parse_ap_supported(info: &str) -> bool {
+    let mut in_modes = false;
+    for line in info.lines() {
+        let t = line.trim();
+        if t.starts_with("Supported interface modes:") {
+            in_modes = true;
+        } else if in_modes {
+            match t.strip_prefix("* ") {
+                Some(m) if m.trim() == "AP" => return true,
+                Some(_) => {}
+                None => in_modes = false,
+            }
+        }
+    }
+    false
+}
+
+/// Returns whether any interface combination allows managed + AP together, and
+/// the highest `#channels` among such combinations.
+pub fn parse_combinations(info: &str) -> (bool, Option<u32>) {
+    let mut combos: Vec<String> = Vec::new();
+    let mut in_section = false;
+    for line in info.lines() {
+        let t = line.trim();
+        if t.starts_with("valid interface combinations:") {
+            in_section = true;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("* ") {
+            combos.push(rest.to_string());
+        } else if !t.is_empty() && (t.starts_with("#{") || t.starts_with("total") || t.contains("#channels")) {
+            if let Some(last) = combos.last_mut() {
+                last.push(' ');
+                last.push_str(t);
+            }
+        } else {
+            in_section = false;
+        }
+    }
+    let mut ok = false;
+    let mut max_ch = None;
+    for c in combos.iter().filter(|c| combo_allows_managed_and_ap(c)) {
+        ok = true;
+        if let Some(ch) = c.split("#channels <=").nth(1).and_then(leading_num) {
+            max_ch = Some(max_ch.map_or(ch, |m: u32| m.max(ch)));
+        }
+    }
+    (ok, max_ch)
+}
+
+fn leading_num(s: &str) -> Option<u32> {
+    let s = s.trim_start();
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    s[..end].parse().ok()
+}
+
+/// A combination such as `#{ managed } <= 1, #{ AP } <= 1, total <= 2` allows a client and
+/// an AP at the same time. Both types in one group need that group's limit to be at least 2,
+/// and `#{ managed, AP } <= 1` or `total <= 1` only means one or the other.
+fn combo_allows_managed_and_ap(c: &str) -> bool {
+    let groups: Vec<(Vec<&str>, u32)> = c
+        .split("#{")
+        .skip(1)
+        .filter_map(|g| {
+            let (types, rest) = g.split_once('}')?;
+            let max = rest.trim_start().strip_prefix("<=").and_then(leading_num)?;
+            Some((types.split(',').map(str::trim).collect(), max))
+        })
+        .collect();
+    let total = c.split("total <=").nth(1).and_then(leading_num).unwrap_or(u32::MAX);
+    if total < 2 {
+        return false;
+    }
+    let with = |t: &'static str| groups.iter().enumerate().filter(move |(_, (ty, max))| *max >= 1 && ty.contains(&t));
+    with("managed").any(|(i, (_, max))| with("AP").any(|(j, _)| i != j || *max >= 2))
+}
+
+/// Frequencies the radio may initiate radiation on (not disabled and not no-IR).
+pub async fn usable_freqs(phy: &str) -> Vec<u32> {
+    let out = match run("iw", &["phy", phy, "channels"]).await {
+        Ok(o) => o,
+        Err(_) => run("iw", &["phy", phy, "info"]).await.unwrap_or_default(),
+    };
+    parse_usable_freqs(&out)
+}
+
+pub fn parse_usable_freqs(out: &str) -> Vec<u32> {
+    let mut res = Vec::new();
+    let mut cur: Option<(u32, bool)> = None;
+    let flush = |cur: &mut Option<(u32, bool)>, res: &mut Vec<u32>| {
+        if let Some((f, ok)) = cur.take() {
+            if ok {
+                res.push(f);
+            }
+        }
+    };
+    for line in out.lines() {
+        let t = line.trim();
+        let lower = t.to_ascii_lowercase();
+        if let Some(rest) = t.strip_prefix("* ") {
+            if let Some(mhz) = rest.split(" MHz").next().and_then(|f| f.trim().parse::<f64>().ok()) {
+                if rest.contains("MHz") {
+                    flush(&mut cur, &mut res);
+                    let bad = lower.contains("disabled") || lower.contains("no ir") || lower.contains("passive scan");
+                    cur = Some((mhz as u32, !bad));
+                    continue;
+                }
+            }
+            flush(&mut cur, &mut res);
+        } else if let Some((_, ok)) = cur.as_mut() {
+            if lower == "no ir" || lower.contains("disabled") || lower == "passive scanning" {
+                *ok = false;
+            } else if t.ends_with(':') && !t.starts_with("Channel widths") {
+                flush(&mut cur, &mut res);
+            }
+        }
+    }
+    flush(&mut cur, &mut res);
+    res.sort_unstable();
+    res.dedup();
+    res
+}
+
+pub async fn station_macs(ap: &str) -> Vec<(String, Option<u64>)> {
+    let out = run("iw", &["dev", ap, "station", "dump"]).await.unwrap_or_default();
+    parse_station_dump(&out)
+}
+
+pub fn parse_station_dump(out: &str) -> Vec<(String, Option<u64>)> {
+    let mut v: Vec<(String, Option<u64>)> = Vec::new();
+    for line in out.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Station ") {
+            if let Some(mac) = rest.split_whitespace().next() {
+                v.push((mac.to_ascii_lowercase(), None));
+            }
+        } else if let Some(rest) = t.strip_prefix("connected time:") {
+            if let Some(last) = v.last_mut() {
+                last.1 = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+            }
+        }
+    }
+    v
+}
+
+pub fn clients(stations: Vec<(String, Option<u64>)>, leases: &str) -> Vec<Client> {
+    let leases: Vec<(String, Ipv4Addr, Option<String>)> = leases
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 4 {
+                return None;
+            }
+            let host = (f[3] != "*").then(|| f[3].to_string());
+            Some((f[1].to_ascii_lowercase(), f[2].parse().ok()?, host))
+        })
+        .collect();
+    stations
+        .into_iter()
+        .map(|(mac, secs)| {
+            let lease = leases.iter().find(|l| l.0 == mac);
+            Client {
+                ip: lease.map(|l| l.1),
+                hostname: lease.and_then(|l| l.2.clone()),
+                mac,
+                connected_secs: secs,
+                reserved: false,
+                name_source: None,
+            }
+        })
+        .collect()
+}
+
+pub async fn default_iface() -> Option<String> {
+    let out = run("ip", &["-j", "route", "show", "default"]).await.ok()?;
+    let v: serde_json::Value = serde_json::from_str(&out).ok()?;
+    v.as_array()?.iter().find_map(|r| r.get("dev")?.as_str().map(String::from))
+}
+
+/// IPv4 prefixes currently routed in the main table (to detect subnet clashes).
+pub async fn main_routes() -> Vec<Ipv4Net> {
+    let out = run("ip", &["-j", "-4", "route", "show", "table", "main"]).await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| {
+                    let dst = r.get("dst")?.as_str()?;
+                    if dst == "default" {
+                        return None;
+                    }
+                    if dst.contains('/') { dst.parse().ok() } else { format!("{dst}/32").parse().ok() }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub async fn rule_priorities() -> Vec<u32> {
+    let out = run("ip", &["-j", "-4", "rule", "show"]).await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+    v.as_array()
+        .map(|a| a.iter().filter_map(|r| r.get("priority")?.as_u64().map(|p| p as u32)).collect())
+        .unwrap_or_default()
+}
+
+/// Soft (e.g. NetworkManager "Wi-Fi off") or hard rfkill block on the radio.
+pub fn rfkill_blocked(phy: &str) -> bool {
+    let dir = format!("/sys/class/ieee80211/{phy}");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return false };
+    rd.flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("rfkill"))
+        .any(|e| ["soft", "hard"].iter().any(|f| read_sys(&format!("{}/{f}", e.path().display())).as_deref() == Some("1")))
+}
+
+/// Sends one A query and returns (rcode, answer count).
+pub async fn dns_probe(server: std::net::Ipv4Addr, name: &str, wait: Duration) -> Result<(u8, u16)> {
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    let id = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(7) & 0xffff) as u16;
+    let mut q = Vec::with_capacity(64);
+    q.extend(id.to_be_bytes());
+    q.extend([0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.') {
+        q.push(label.len() as u8);
+        q.extend(label.as_bytes());
+    }
+    q.extend([0, 0, 1, 0, 1]);
+    sock.send_to(&q, (server, 53)).await?;
+    let mut buf = [0u8; 1500];
+    tokio::time::timeout(wait, async {
+        loop {
+            let (n, _) = sock.recv_from(&mut buf).await?;
+            if n >= 12 && buf[..2] == id.to_be_bytes() {
+                return Ok((buf[3] & 0x0f, u16::from_be_bytes([buf[6], buf[7]])));
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("no answer from {server}"))?
+}
+
+pub fn read_ip_forward() -> String {
+    read_sys("/proc/sys/net/ipv4/ip_forward").unwrap_or_else(|| "0".into())
+}
+
+pub fn write_ip_forward(v: &str) -> Result<()> {
+    std::fs::write("/proc/sys/net/ipv4/ip_forward", v).context("writing net.ipv4.ip_forward")
+}
+
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct WgInfo {
+    pub endpoints: Vec<SocketAddr>,
+    pub fwmarks: Vec<u32>,
+}
+
+pub async fn wireguard_info() -> Option<WgInfo> {
+    let eps = run("wg", &["show", "all", "endpoints"]).await.ok()?;
+    let marks = run("wg", &["show", "all", "fwmark"]).await.unwrap_or_default();
+    Some(parse_wg(&eps, &marks))
+}
+
+pub fn parse_wg(endpoints: &str, fwmarks: &str) -> WgInfo {
+    let mut info = WgInfo::default();
+    for line in endpoints.lines() {
+        if let Some(ep) = line.split('\t').nth(2) {
+            if let Ok(sa) = ep.trim().parse::<SocketAddr>() {
+                if !info.endpoints.contains(&sa) {
+                    info.endpoints.push(sa);
+                }
+            }
+        }
+    }
+    for line in fwmarks.lines() {
+        if let Some(m) = line.split('\t').nth(1) {
+            let m = m.trim();
+            let parsed = m.strip_prefix("0x").map_or_else(|| m.parse().ok(), |h| u32::from_str_radix(h, 16).ok());
+            if let Some(m) = parsed.filter(|m| *m != 0) {
+                if !info.fwmarks.contains(&m) {
+                    info.fwmarks.push(m);
+                }
+            }
+        }
+    }
+    info
+}
+
+/// Base chains of other tables that drop forwarded traffic by default.
+pub async fn foreign_forward_drop() -> Vec<String> {
+    let out = match run("nft", &["-j", "list", "chains"]).await {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+    let mut res = Vec::new();
+    if let Some(items) = v.get("nftables").and_then(|n| n.as_array()) {
+        for it in items {
+            let Some(c) = it.get("chain") else { continue };
+            let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("");
+            if s("hook") == "forward" && s("policy") == "drop" && s("table") != "apctl" {
+                res.push(format!("{} {}/{}", s("family"), s("table"), s("name")));
+            }
+        }
+    }
+    res
+}
+
+/// Fedora's firewalld rejects DHCP/DNS from unknown interfaces and their forwarded traffic,
+/// and a reject in its table cannot be overridden from ours. Hotspot interfaces go into the
+/// "trusted" zone at runtime only, so a firewalld reload or reboot never leaves them there.
+pub mod firewalld {
+    use super::*;
+
+    const ZONE: &str = "trusted";
+
+    async fn cmd(args: &[&str]) -> Result<String> {
+        run("firewall-cmd", args).await
+    }
+
+    async fn running() -> bool {
+        has_program("firewall-cmd").await && cmd(&["--state"]).await.is_ok()
+    }
+
+    /// Moves `wanted` into the trusted zone and takes `added` interfaces that are no longer
+    /// wanted out of it. Returns what is in the zone now on our behalf.
+    pub async fn sync(added: &[String], wanted: &[String]) -> Vec<String> {
+        if !running().await {
+            return Vec::new();
+        }
+        for i in added.iter().filter(|i| !wanted.contains(i)) {
+            let _ = cmd(&["--zone", ZONE, "--remove-interface", i]).await;
+        }
+        let mut now = Vec::new();
+        for i in wanted {
+            let zone = cmd(&["--get-zone-of-interface", i]).await.unwrap_or_default();
+            if zone.trim() == ZONE {
+                now.push(i.clone());
+                continue;
+            }
+            match cmd(&["--zone", ZONE, "--change-interface", i]).await {
+                Ok(_) => now.push(i.clone()),
+                Err(e) => log::warn!("firewalld: adding {i} to zone {ZONE}: {e:#}"),
+            }
+        }
+        now
+    }
+
+    pub async fn remove_stale() {
+        if !running().await {
+            return;
+        }
+        let list = cmd(&["--zone", ZONE, "--list-interfaces"]).await.unwrap_or_default();
+        for i in list.split_whitespace().filter(|i| i.starts_with("apctl")) {
+            let _ = cmd(&["--zone", ZONE, "--remove-interface", i]).await;
+        }
+    }
+}
+
+/// Opens forwarding for apctl interfaces in iptables-managed firewalls (Docker, ufw) whose
+/// FORWARD policy is DROP. A drop in another table cannot be overridden from our own
+/// nftables table; apctl's rules run first, so route and kill-switch policy still apply.
+pub mod ipt {
+    use super::*;
+
+    const TOOLS: [&str; 2] = ["iptables", "iptables-legacy"];
+
+    fn rules(iface: &str) -> [Vec<String>; 2] {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        [
+            s(&["-i", iface, "-m", "comment", "--comment", "apctl", "-j", "ACCEPT"]),
+            s(&["-o", iface, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-m", "comment", "--comment", "apctl", "-j", "ACCEPT"]),
+        ]
+    }
+
+    async fn run_s(tool: &str, args: Vec<String>) -> Result<String> {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run(tool, &refs).await
+    }
+
+    /// Docker's DOCKER-USER chain is the supported hook; otherwise FORWARD if its policy drops.
+    async fn target(tool: &str) -> Option<&'static str> {
+        if run(tool, &["-w", "-n", "-L", "DOCKER-USER"]).await.is_ok() {
+            return Some("DOCKER-USER");
+        }
+        let rules = run(tool, &["-w", "-S", "FORWARD"]).await.ok()?;
+        (rules.lines().next() == Some("-P FORWARD DROP")).then_some("FORWARD")
+    }
+
+    /// Querying iptables-legacy creates legacy tables, so only use it when they already exist.
+    async fn usable(tool: &str) -> bool {
+        if !has_program(tool).await {
+            return false;
+        }
+        tool != "iptables-legacy"
+            || std::fs::read_to_string("/proc/net/ip_tables_names").is_ok_and(|t| t.lines().any(|l| l == "filter"))
+    }
+
+    /// Our rules currently in a chain, as "-A CHAIN ..." argument lists.
+    async fn ours(tool: &str, chain: &str) -> Vec<Vec<String>> {
+        run(tool, &["-w", "-S", chain])
+            .await
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("--comment apctl"))
+            .map(|l| l.split_whitespace().map(String::from).collect())
+            .collect()
+    }
+
+    /// Accept rules for every AP interface (named apctl* or dedicated adapters); stale ones go.
+    pub async fn ensure(ifaces: &[String]) -> Vec<String> {
+        let mut names: Vec<String> = vec!["apctl+".into()];
+        names.extend(ifaces.iter().filter(|i| !i.starts_with("apctl")).cloned());
+        let mut done = Vec::new();
+        for tool in TOOLS {
+            if !usable(tool).await {
+                continue;
+            }
+            let Some(chain) = target(tool).await else { continue };
+            for rule in ours(tool, chain).await {
+                let iface = rule.iter().position(|a| a == "-i" || a == "-o").and_then(|i| rule.get(i + 1));
+                if iface.is_some_and(|i| !names.contains(i)) {
+                    let mut del = rule.clone();
+                    del[0] = "-D".into();
+                    del.insert(0, "-w".into());
+                    let _ = run_s(tool, del).await;
+                }
+            }
+            for name in &names {
+                for rule in rules(name) {
+                    let mut check = vec!["-w".to_string(), "-C".into(), chain.into()];
+                    check.extend(rule.iter().cloned());
+                    if run_s(tool, check).await.is_err() {
+                        let mut ins = vec!["-w".to_string(), "-I".into(), chain.into(), "1".into()];
+                        ins.extend(rule);
+                        match run_s(tool, ins).await {
+                            Ok(_) => log::info!("allowed forwarding for {name} in {tool} {chain}"),
+                            Err(e) => log::warn!("{e:#}"),
+                        }
+                    }
+                }
+            }
+            done.push(format!("{tool}/{chain}"));
+        }
+        done
+    }
+
+    pub async fn remove() {
+        for tool in TOOLS {
+            if !usable(tool).await {
+                continue;
+            }
+            for chain in ["DOCKER-USER", "FORWARD"] {
+                for mut rule in ours(tool, chain).await {
+                    rule[0] = "-D".into();
+                    rule.insert(0, "-w".into());
+                    let _ = run_s(tool, rule).await;
+                }
+            }
+        }
+    }
+}
+
+pub mod nm {
+    use super::*;
+
+    pub async fn available() -> bool {
+        has_program("nmcli").await && run("nmcli", &["-t", "-f", "RUNNING", "general"]).await.is_ok_and(|o| o.trim() == "running")
+    }
+
+    pub async fn set_unmanaged(iface: &str) {
+        for _ in 0..10 {
+            if run("nmcli", &["device", "set", iface, "managed", "no"]).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        log::warn!("could not mark {iface} unmanaged in NetworkManager");
+    }
+
+    pub async fn active_connection(iface: &str) -> Option<String> {
+        let out = run("nmcli", &["-t", "-f", "UUID,DEVICE", "connection", "show", "--active"]).await.ok()?;
+        out.lines().find_map(|l| {
+            let (uuid, dev) = l.split_once(':')?;
+            (dev == iface).then(|| uuid.to_string())
+        })
+    }
+
+    pub async fn band(uuid: &str) -> Result<String> {
+        Ok(run("nmcli", &["-g", "802-11-wireless.band", "connection", "show", uuid]).await?.trim().to_string())
+    }
+
+    pub async fn set_band(uuid: &str, band: &str) -> Result<()> {
+        run("nmcli", &["connection", "modify", uuid, "802-11-wireless.band", band]).await.map(|_| ())
+    }
+
+    /// Re-activates in the background: nmcli blocks until association completes.
+    pub fn reactivate(uuid: &str) {
+        let uuid = uuid.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = run("nmcli", &["--wait", "30", "connection", "up", &uuid]).await {
+                log::warn!("re-activating uplink connection: {e:#}");
+            }
+        });
+    }
+
+    pub async fn disconnect(iface: &str) -> Result<()> {
+        run("nmcli", &["device", "disconnect", iface]).await.map(|_| ())
+    }
+
+    pub fn connect(iface: &str) {
+        let iface = iface.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = run("nmcli", &["--wait", "30", "device", "connect", &iface]).await {
+                log::warn!("reconnecting {iface}: {e:#}");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USER_COMBOS: &str = "\tvalid interface combinations:
+\t\t * #{ managed } <= 1, #{ P2P-client, P2P-GO } <= 1, #{ P2P-device } <= 1,
+\t\t   total <= 3, #channels <= 2
+\t\t * #{ managed } <= 1, #{ AP, P2P-client, P2P-GO } <= 1, #{ P2P-device } <= 1,
+\t\t   total <= 3, #channels <= 1
+\tHT Capability overrides:
+\t\t * MCS: ff ff ff ff ff ff ff ff ff ff
+";
+
+    #[test]
+    fn combinations_intel() {
+        assert_eq!(parse_combinations(USER_COMBOS), (true, Some(1)));
+        let no_ap = "valid interface combinations:\n * #{ managed } <= 1, #{ P2P-client } <= 1,\n   total <= 2, #channels <= 1\n";
+        assert_eq!(parse_combinations(no_ap), (false, None));
+        let either = "valid interface combinations:\n\t * #{ managed, AP } <= 1,\n\t   total <= 1, #channels <= 1\n";
+        assert_eq!(parse_combinations(either), (false, None));
+        let shared_group = "valid interface combinations:\n\t * #{ managed, AP, mesh point } <= 2,\n\t   total <= 2, #channels <= 2\n";
+        assert_eq!(parse_combinations(shared_group), (true, Some(2)));
+        let low_total = "valid interface combinations:\n\t * #{ managed } <= 1, #{ AP } <= 1,\n\t   total <= 1, #channels <= 1\n";
+        assert_eq!(parse_combinations(low_total), (false, None));
+        let ath = "valid interface combinations:\n\t * #{ managed } <= 2048, #{ AP, mesh point } <= 8, #{ P2P-client, P2P-GO } <= 1, #{ IBSS } <= 1,\n\t   total <= 2048, #channels <= 1, STA/AP BI must match\n\t * #{ managed } <= 1, #{ AP, P2P-GO } <= 1,\n\t   total <= 2, #channels <= 2\n";
+        assert_eq!(parse_combinations(ath), (true, Some(2)));
+        let p2p_go_only = "valid interface combinations:\n\t * #{ managed } <= 1, #{ P2P-GO } <= 1,\n\t   total <= 2, #channels <= 1\n";
+        assert_eq!(parse_combinations(p2p_go_only), (false, None));
+    }
+
+    #[test]
+    fn ap_modes() {
+        let info = "\tSupported interface modes:\n\t\t * IBSS\n\t\t * managed\n\t\t * AP\n\t\t * monitor\n\tBand 1:\n";
+        assert!(parse_ap_supported(info));
+        assert!(!parse_ap_supported("\tSupported interface modes:\n\t\t * managed\n\t\t * monitor\n\tBand 1:\n\t\t * AP\n"));
+    }
+
+    #[test]
+    fn link_parse() {
+        let out = "Connected to 11:22:33:44:55:66 (on wlan0)\n\tSSID: Home Net\n\tfreq: 5180.0\n\tRX: 1 bytes\n";
+        let l = parse_link("wlan0", out).unwrap();
+        assert_eq!(l.freq, 5180);
+        assert_eq!(l.ssid.as_deref(), Some("Home Net"));
+        assert!(parse_link("wlan0", "Not connected.\n").is_none());
+    }
+
+    #[test]
+    fn channels_new_and_old_format() {
+        let new = "Band 1:
+\t* 2412 MHz [1]
+\t  Maximum TX power: 22.0 dBm
+\t  Channel widths: 20MHz HT40+
+\t* 2467 MHz [12]
+\t  Maximum TX power: 22.0 dBm
+\t  No IR
+\t  Channel widths: 20MHz HT40-
+Band 2:
+\t* 5180 MHz [36]
+\t  Maximum TX power: 22.0 dBm
+\t  No IR
+\t* 5260 MHz [52] (disabled)
+";
+        assert_eq!(parse_usable_freqs(new), vec![2412]);
+        let old = "\t\tFrequencies:
+\t\t\t* 2412 MHz [1] (22.0 dBm)
+\t\t\t* 2467 MHz [12] (22.0 dBm) (no IR)
+\t\t\t* 5180 MHz [36] (22.0 dBm)
+\t\t\t* 5260 MHz [52] (disabled)
+";
+        assert_eq!(parse_usable_freqs(old), vec![2412, 5180]);
+    }
+
+    #[test]
+    fn stations_and_leases() {
+        let dump = "Station AA:bb:cc:dd:ee:01 (on apctl0)\n\tinactive time:\t10 ms\n\tconnected time:\t42 seconds\nStation aa:bb:cc:dd:ee:02 (on apctl0)\n";
+        let leases = "1700000000 aa:bb:cc:dd:ee:01 10.77.0.23 phone 01:aa\n1700000000 aa:bb:cc:dd:ee:02 10.77.0.24 * *\n";
+        let c = clients(parse_station_dump(dump), leases);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].hostname.as_deref(), Some("phone"));
+        assert_eq!(c[0].connected_secs, Some(42));
+        assert_eq!(c[1].ip, Some(Ipv4Addr::new(10, 77, 0, 24)));
+        assert_eq!(c[1].hostname, None);
+    }
+
+    #[test]
+    fn wg_parse() {
+        let eps = "wg0\tABC=\t203.0.113.5:51820\nwg0\tDEF=\t(none)\nwg1\tGHI=\t[2001:db8::1]:443\n";
+        let marks = "wg0\t0xca6c\nwg1\toff\n";
+        let i = parse_wg(eps, marks);
+        assert_eq!(i.endpoints.len(), 2);
+        assert_eq!(i.fwmarks, vec![0xca6c]);
+    }
+
+    #[test]
+    fn ap_mac() {
+        assert_eq!(derive_ap_mac([0x3c, 0x22, 0xfb, 0x01, 0x02, 0x03], 0), "3e:22:fb:01:02:03");
+        assert_eq!(derive_ap_mac([0x3e, 0x22, 0xfb, 0x01, 0x02, 0x03], 1), "3a:22:fb:01:02:04");
+    }
+}

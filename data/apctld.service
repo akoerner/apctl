@@ -1,0 +1,20 @@
+[Unit]
+Description=apctl Wi-Fi hotspot daemon
+After=network.target NetworkManager.service
+Wants=network.target
+
+[Service]
+Type=dbus
+BusName=org.apctl.Daemon
+ExecStart=@BINDIR@/apctld
+Restart=on-failure
+RuntimeDirectory=apctl
+RuntimeDirectoryPreserve=restart
+StateDirectory=apctl
+ConfigurationDirectory=apctl
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

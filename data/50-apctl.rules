@@ -1,0 +1,6 @@
+// Members of the "apctl" group may manage hotspots from an active local session without a password.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.apctl.manage" && subject.isInGroup("apctl") && subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});

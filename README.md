@@ -1,0 +1,182 @@
+# apctl
+
+Android-style Wi-Fi hotspots for Linux. Run one or more hotspots on the same card that keeps your Wi-Fi connection, and decide per hotspot whether clients get no internet, the uplink, or your WireGuard VPN. Comes with a CLI, a GTK 4 GUI and a tray icon.
+
+- Hotspots run alongside the Wi-Fi client connection on cards that support it (most Intel cards), following the uplink's channel
+- Per-hotspot routing: `local` (no internet), `uplink`, or `vpn`, with a kill switch when the VPN drops
+- Turn internet off for the host itself while hotspot clients keep theirs
+- DHCP with fixed addresses, client hostnames resolvable as `<name>.<domain>` from clients and from the host
+- Pi-hole style ad blocking with popular lists, allow/block lists, automatic updates, statistics, and optional blocking for the host
+- QR codes, WPS push button and PIN, auto-off when idle
+- Security rating per profile (none / weak / strong), JSON import and export
+
+## Requirements
+
+- Ubuntu 24.04 or newer, Debian 13, or Fedora 40 or newer (GTK 4.10+, libadwaita 1.4+)
+- systemd, NetworkManager optional, systemd-resolved optional
+- A Wi-Fi card with AP support. To keep your Wi-Fi connection while hosting, `iw list` must show a combination like:
+
+  ```
+  valid interface combinations:
+       * #{ managed } <= 1, #{ AP, P2P-client, P2P-GO } <= 1, ...
+         total <= 3, #channels <= 1
+  ```
+
+  `#channels <= 1` means the hotspot always uses the uplink's channel. A second USB adapter can host instead (`--dedicated`).
+
+  `apctl ifaces` (and the interface row in the GUI editor) checks this for you:
+
+  ```
+  Wi-Fi:
+    wlp59s0    phy0   connected, ch 6       shares   hotspot and Wi-Fi connection together, on the uplink's channel 6
+    wlx00e04c  phy1   not connected         AP only  can be an access point only instead of a Wi-Fi connection; use it as a dedicated adapter
+  ```
+
+  | Verdict | Meaning |
+  |---|---|
+  | shares | Hotspot and Wi-Fi connection run together |
+  | not now | Supported, but the uplink's current channel is radar/no-IR, so no AP may start there; use `--on-conflict force-2g` or a dedicated adapter |
+  | AP only | AP mode only instead of the connection; usable as a dedicated adapter |
+  | no AP | Driver has no AP mode |
+
+## Install
+
+```sh
+make setup                               # system packages + Rust via rustup if needed (uses sudo)
+make build                               # as your user
+sudo make install GROUP_RULE=1 AUTOSTART=1
+```
+
+Log out and back in afterwards so the new `apctl` group membership applies.
+
+`make setup` installs:
+
+| | Ubuntu / Debian | Fedora |
+|---|---|---|
+| Build | build-essential pkg-config libgtk-4-dev libadwaita-1-dev | gcc pkgconf-pkg-config gtk4-devel libadwaita-devel |
+| Runtime | iw hostapd dnsmasq-base nftables iproute2 wireguard-tools conntrack polkitd curl | iw hostapd dnsmasq nftables iproute wireguard-tools conntrack-tools polkit curl |
+| Rust | rustup stable if the system Rust is older than 1.92 | same |
+
+`./setup.sh --dry-run` prints the commands without running them; `--no-rust` skips the toolchain.
+
+Install options:
+
+| Variable | Effect |
+|---|---|
+| `GROUP_RULE=1` | Members of group `apctl` manage hotspots without a password prompt; adds the invoking user |
+| `AUTOSTART=1` | Starts the tray on login |
+| `PREFIX=/usr/local` | Install prefix |
+
+Other targets: `make test`, `make lint`, `sudo make uninstall` (`PURGE=1` also deletes profiles and state).
+
+Without `GROUP_RULE`, every change asks for an admin password through polkit. Do not run the GUI as root; the tray then has no session to attach to.
+
+## Quick start
+
+```sh
+apctl ifaces                                   # radios, AP support, VPN interfaces
+apctl profile add home --ssid "My Hotspot"     # prompts for a password
+apctl up home
+apctl qr home                                  # scan with a phone
+apctl route home vpn                           # local | uplink | vpn
+apctl host-internet off                        # this machine offline, clients unaffected
+apctl status
+apctl down --all
+```
+
+GUI: run `apctl-gui` or open "Hotspot" from the menu. Closing the window keeps it in the tray. Right-click the tray icon to toggle profiles, ad blocking and routing.
+
+## Profiles
+
+Profiles live in `/etc/apctl/profiles/<name>.toml` (root only, they contain passwords). Edit them with `apctl profile set`, the GUI editor, or by hand followed by `sudo systemctl restart apctld`.
+
+```sh
+apctl profile add guest --ssid Guest --route uplink --isolate true --auto-off 30
+apctl profile set guest --band 2.4 --channel 6 --country DE
+apctl profile show guest
+```
+
+Main options (see `apctl profile add --help` for all):
+
+| Option | Meaning |
+|---|---|
+| `--security` | `wpa2`, `wpa2-wpa3`, `wpa3`, `legacy` (WPA1/WPA2 + TKIP for picky devices), `open` |
+| `--route` / `--vpn` | Client routing and the VPN interface used for `vpn` |
+| `--band` / `--channel` / `--on-conflict` | Radio settings when not following an uplink, and what to do if the uplink's channel cannot host an AP |
+| `--address` / `--dns` / `--domain` | Gateway subnet, upstream DNS, local domain (default `lan`) |
+| `--force-dns` | Redirect clients' DNS to the hotspot resolver and block DNS over TLS |
+| `--auto-off` | Minutes without clients before turning off |
+| `--dedicated` | Use a whole separate adapter (`--iface auto` picks a spare one) |
+
+Each profile is rated in the GUI, tray and `apctl list`:
+
+| Rating | When |
+|---|---|
+| Strong (green) | WPA2 or WPA2/WPA3 with 12+ character password, or WPA3 |
+| Weak (amber) | `legacy` mode, or WPA2 with a shorter password |
+| None (red) | `open` |
+
+### Import and export
+
+```sh
+apctl profile export -o profiles.json          # all, or name them
+apctl profile import profiles.json [--replace]
+```
+
+The GUI has the same under the main menu. Exports contain passwords and are written with mode 0600. Conflicting subnets are reassigned on import.
+
+## Clients, names and fixed addresses
+
+```sh
+apctl clients home
+apctl lease pin home aa:bb:cc:dd:ee:ff --name phone   # keep its current address
+apctl lease add home aa:bb:cc:dd:ee:ff 10.77.0.50 --name nas
+apctl dns add home printer 192.168.1.9
+```
+
+Clients resolve each other as `<hostname>.<domain>`. With systemd-resolved, the host resolves those names too. Reservations for devices with randomized MACs also match by hostname.
+
+## Ad blocking
+
+```sh
+apctl adblock on home
+apctl adblock status
+apctl adblock allow example.com
+apctl adblock check ads.example.net
+apctl adblock interval 24          # hours, 0 = manual
+apctl adblock host on              # also block for this machine
+apctl adblock stats
+```
+
+Configuration is in `/etc/apctl/adblock.toml`, downloaded lists and statistics in `/var/lib/apctl`.
+
+## Firewalls
+
+apctl manages its own nftables table (`inet apctl`) and adapts to other firewalls while hotspots run:
+
+- **firewalld** (Fedora default): hotspot interfaces go into the `trusted` zone at runtime and are removed when they stop. Nothing is changed permanently.
+- **Docker / ufw**: when the iptables FORWARD policy is DROP, accept rules tagged `apctl` are added to `DOCKER-USER` or `FORWARD` and removed afterwards.
+
+Other firewalls that drop forwarded traffic are reported as a warning in `apctl status` and the GUI.
+
+## Troubleshooting
+
+- **Logs**: `journalctl -u apctld -f` shows hostapd and dnsmasq output per hotspot.
+- **Hotspot will not start**: `apctl ifaces` shows whether the radio can share its connection right now; `rfkill list` shows whether Wi-Fi is blocked.
+- **Device cannot see the network**: if the uplink is on 2.4 GHz channel 12 or 13, some devices only scan 1 to 11. On 5 GHz, use `--on-conflict force-2g` for 2.4 GHz-only devices.
+- **"Wrong password" on old devices**: try `--security legacy`, forget the network on the device, and check the log for `4-Way Handshake failed` (wrong key) or `EAPOL-Key timeout` (driver problem).
+- **Clients connected but no internet**: check warnings in `apctl status`. With `--route vpn`, the VPN interface must be up.
+- **Fedora with SELinux**: if hostapd or dnsmasq fail to start, check `sudo ausearch -m avc -ts recent`.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `/usr/local/bin/apctld`, `apctl`, `apctl-gui` | Daemon, CLI, GUI |
+| `/etc/systemd/system/apctld.service` | Daemon unit |
+| `/etc/apctl/` | Profiles, ad blocking config |
+| `/var/lib/apctl/` | Block lists, statistics |
+| `/run/apctl/` | Generated hostapd/dnsmasq configs, leases, control sockets |
+| `/usr/share/dbus-1/`, `/usr/share/polkit-1/`, `/etc/polkit-1/rules.d/50-apctl.rules` | D-Bus service and permissions |
+
+Source layout: `crates/apctld` (root daemon on the system bus), `crates/apctl` (CLI), `crates/apctl-gui` (GTK GUI and tray), `crates/apctl-common` (shared types and D-Bus interface).
