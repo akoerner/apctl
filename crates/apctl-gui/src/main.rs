@@ -519,7 +519,14 @@ impl Ui {
         let edit = gtk::Button::builder().label("Edit…").valign(gtk::Align::Center).build();
         let delete = gtk::Button::builder().icon_name("user-trash-symbolic").valign(gtk::Align::Center).tooltip_text("Delete").build();
         delete.add_css_class("flat");
+        let export = gtk::Button::builder()
+            .icon_name("document-send-symbolic")
+            .valign(gtk::Align::Center)
+            .tooltip_text("Export to a JSON file")
+            .css_classes(["flat"])
+            .build();
         settings.add_suffix(&edit);
+        settings.add_suffix(&export);
         settings.add_suffix(&delete);
         for r in [&route.clone().upcast::<gtk::Widget>(), adblock.upcast_ref(), uplink.upcast_ref(), network.upcast_ref(), connect.upcast_ref(), settings.upcast_ref()] {
             expander.add_row(r);
@@ -555,6 +562,8 @@ impl Ui {
         let ssid = p.ssid.clone();
         let u = self.clone();
         delete.connect_clicked(move |_| u.confirm_delete(&name, &ssid));
+        let (u, name) = (self.clone(), p.name.clone());
+        export.connect_clicked(move |_| io_ui::export_one(&u, &name));
 
         ProfileRow {
             expander,

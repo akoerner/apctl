@@ -143,7 +143,7 @@ apctl profile export -o profiles.json          # all, or name them
 apctl profile import profiles.json [--replace]
 ```
 
-The GUI has the same under the main menu. Exports contain passwords and are written with mode 0600. Conflicting subnets are reassigned on import.
+In the GUI, use *Import profiles…* and *Export profiles…* in the main menu, or the export button on a hotspot's *Profile* row to export just that one. Exports contain passwords and are written with mode 0600. Conflicting subnets are reassigned on import.
 
 ## DNS and static IPs
 

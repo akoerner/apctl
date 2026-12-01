@@ -16,40 +16,56 @@ fn json_filter() -> gio::ListStore {
 }
 
 pub fn export(ui: &Rc<Ui>) {
+    let names: Vec<String> = ui.status.borrow().as_ref().map(|s| s.profiles.iter().map(|p| p.name.clone()).collect()).unwrap_or_default();
+    if names.is_empty() {
+        return ui.toast("There are no profiles to export");
+    }
     let ui = ui.clone();
+    glib::spawn_future_local(async move { write_bundle(&ui, names, "Export profiles", "apctl-profiles.json").await });
+}
+
+pub fn export_one(ui: &Rc<Ui>, name: &str) {
+    let (ui, name) = (ui.clone(), name.to_string());
     glib::spawn_future_local(async move {
-        let Some(proxy) = ui.proxy() else { return };
-        let names: Vec<String> = ui.status.borrow().as_ref().map(|s| s.profiles.iter().map(|p| p.name.clone()).collect()).unwrap_or_default();
-        if names.is_empty() {
-            return ui.toast("There are no profiles to export");
-        }
-        let dialog = gtk::FileDialog::builder().title("Export profiles").initial_name("apctl-profiles.json").filters(&json_filter()).build();
-        let Ok(file) = dialog.save_future(Some(&ui.window)).await else { return };
-        let Some(path) = file.path() else { return ui.toast("Choose a local file") };
-        let mut profiles = Vec::new();
-        for n in &names {
-            match proxy.get_profile(n).await.map_err(|e| error_text(&e)).and_then(|s| parse::<Profile>(&s)) {
-                Ok(p) => profiles.push(p),
-                Err(e) => return ui.toast(&e),
-            }
-        }
-        let text = serde_json::to_string_pretty(&ProfileBundle::new(profiles)).unwrap_or_default();
-        let res = {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)
-                .and_then(|mut f| f.write_all(text.as_bytes()))
-        };
-        match res {
-            Ok(()) => ui.toast(&format!("Exported {} profile(s); the file contains passwords", names.len())),
-            Err(e) => ui.toast(&format!("{}: {e}", path.display())),
-        }
+        let file = format!("{name}.json");
+        write_bundle(&ui, vec![name], "Export profile", &file).await
     });
+}
+
+/// Writes the profiles as a bundle `apctl profile import` and the GUI can read. The file
+/// holds passwords, so it is readable by the owner only, also when replacing a file.
+async fn write_bundle(ui: &Rc<Ui>, names: Vec<String>, title: &str, initial: &str) {
+    let Some(proxy) = ui.proxy() else { return };
+    let dialog = gtk::FileDialog::builder().title(title).initial_name(initial).filters(&json_filter()).build();
+    let Ok(file) = dialog.save_future(Some(&ui.window)).await else { return };
+    let Some(path) = file.path() else { return ui.toast("Choose a local file") };
+    let mut profiles = Vec::new();
+    for n in &names {
+        match proxy.get_profile(n).await.map_err(|e| error_text(&e)).and_then(|s| parse::<Profile>(&s)) {
+            Ok(p) => profiles.push(p),
+            Err(e) => return ui.toast(&e),
+        }
+    }
+    let text = serde_json::to_string_pretty(&ProfileBundle::new(profiles)).unwrap_or_default();
+    let res = {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut f| {
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                f.write_all(text.as_bytes())
+            })
+    };
+    match (res, names.as_slice()) {
+        (Ok(()), [one]) => ui.toast(&format!("Exported '{one}'; the file contains its password")),
+        (Ok(()), _) => ui.toast(&format!("Exported {} profiles; the file contains passwords", names.len())),
+        (Err(e), _) => ui.toast(&format!("{}: {e}", path.display())),
+    }
 }
 
 pub fn import(ui: &Rc<Ui>) {
