@@ -591,7 +591,11 @@ impl Ui {
         row.route.set_selected(RouteMode::ALL.iter().position(|m| *m == route).unwrap_or(0) as u32);
         let vpn_note = match s {
             Some(s) if s.route == RouteMode::Vpn => {
-                if s.vpn_up { format!("{} is up", s.vpn_iface) } else { format!("{} is down, clients are offline", s.vpn_iface) }
+                match (&s.vpn_dns, s.vpn_up) {
+                    (Some(d), true) => format!("{} is up · DNS {d}", s.vpn_iface),
+                    (None, true) => format!("{} is up", s.vpn_iface),
+                    (_, false) => format!("{} is down, clients are offline", s.vpn_iface),
+                }
             }
             _ => String::new(),
         };

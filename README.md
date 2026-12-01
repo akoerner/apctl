@@ -201,6 +201,16 @@ Other lookups go to the profile's upstream servers (`--dns`, default `1.1.1.1, 9
 apctl profile set home --domain home --dns 9.9.9.9,149.112.112.112 --force-dns true
 ```
 
+### Names on the VPN
+
+While a hotspot routes through the VPN, its clients resolve names the same way this computer does, so hosts that only exist on the VPN work from connected devices too. apctl reads the VPN interface's DNS settings from systemd-resolved, NetworkManager or the `wg-quick` config (`DNS = ...`) and follows changes:
+
+- A VPN whose DNS answers everything (a full tunnel, `DNS =` in wg-quick, or `~.` in resolved) replaces the profile's upstream servers.
+- A VPN that only serves some domains (split DNS) gets just those; everything else uses the profile's servers.
+- The VPN's search domains are offered to devices over DHCP, so short names like `nas` work on clients that honor that option (Linux, macOS, iOS; Android and Windows ignore it, use the full name there).
+
+`apctl status` and the GUI's route row show which VPN DNS is in use. Turn it off with `--vpn-dns false` or *Use the VPN's DNS* in the editor.
+
 ### From the host
 
 With systemd-resolved (default on Ubuntu and Fedora), apctl registers each hotspot's domain on its interface, so the host resolves `*.<domain>` through the hotspot and everything else as before. Without systemd-resolved, host names work when *Block ads on this computer* is on, which routes the host's lookups through apctl.

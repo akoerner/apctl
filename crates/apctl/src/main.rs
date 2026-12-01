@@ -258,6 +258,9 @@ struct ProfileOpts {
     /// Redirect clients' DNS to the hotspot resolver and block DNS-over-TLS
     #[arg(long)]
     force_dns: Option<bool>,
+    /// While routing via the VPN, use the VPN's DNS servers and domains like this computer does
+    #[arg(long)]
+    vpn_dns: Option<bool>,
     #[arg(long)]
     adblock: Option<bool>,
     /// Turn off after this many minutes without clients (0 = never)
@@ -364,6 +367,9 @@ impl ProfileOpts {
         }
         if let Some(v) = self.force_dns {
             p.force_dns = v;
+        }
+        if let Some(v) = self.vpn_dns {
+            p.vpn_dns = v;
         }
         if let Some(v) = self.adblock {
             p.adblock = v;
@@ -488,6 +494,9 @@ fn print_status(st: &Status) {
             println!("    {m}");
         }
         println!("    route: {}", route_str(s));
+        if let Some(d) = &s.vpn_dns {
+            println!("    DNS via VPN: {d}");
+        }
         if let Some(d) = &s.dns_problem {
             println!("    DNS PROBLEM: {d}");
         }

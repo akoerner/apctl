@@ -369,6 +369,11 @@ fn show(ui: &Rc<Ui>, base: Profile, is_new: bool, ifs: Interfaces) {
         .subtitle("Redirect hard-coded DNS servers and block DNS-over-TLS")
         .active(base.force_dns)
         .build();
+    let vpn_dns = adw::SwitchRow::builder()
+        .title("Use the VPN's DNS")
+        .subtitle("While routing via the VPN, resolve names like this computer does, including VPN-only hosts")
+        .active(base.vpn_dns)
+        .build();
     let adblock = adw::SwitchRow::builder().title("Block ads and trackers").subtitle("Lists are managed under Ad blocking… in the menu").active(base.adblock).build();
     let mut auto_off_vals: Vec<u32> = AUTO_OFF.to_vec();
     let cur_off = base.auto_off_minutes.unwrap_or(0);
@@ -379,7 +384,7 @@ fn show(ui: &Rc<Ui>, base: Profile, is_new: bool, ifs: Interfaces) {
     let auto_off_refs: Vec<&str> = auto_off_labels.iter().map(String::as_str).collect();
     let auto_off = adw::ComboRow::builder().title("Turn off automatically").model(&gtk::StringList::new(&auto_off_refs)).build();
     auto_off.set_selected(auto_off_vals.iter().position(|m| *m == cur_off).unwrap_or(0) as u32);
-    for w in [domain.upcast_ref::<gtk::Widget>(), force_dns.upcast_ref(), adblock.upcast_ref(), auto_off.upcast_ref()] {
+    for w in [domain.upcast_ref::<gtk::Widget>(), force_dns.upcast_ref(), vpn_dns.upcast_ref(), adblock.upcast_ref(), auto_off.upcast_ref()] {
         local.add(w);
     }
 
@@ -578,6 +583,7 @@ fn show(ui: &Rc<Ui>, base: Profile, is_new: bool, ifs: Interfaces) {
             p.country = (!c.is_empty()).then_some(c);
             p.domain = domain.text().trim().to_ascii_lowercase();
             p.force_dns = force_dns.is_active();
+            p.vpn_dns = vpn_dns.is_active();
             p.adblock = adblock.is_active();
             p.auto_off_minutes = auto_off_vals.get(auto_off.selected() as usize).copied().filter(|m| *m > 0);
             p.reservations = leases.borrow().clone();

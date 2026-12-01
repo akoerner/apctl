@@ -28,6 +28,8 @@ const YIELD_RETRY: Duration = Duration::from_secs(120);
 const MAX_IDLE_YIELDS: u32 = 3;
 /// After resume, hotspots on the uplink's card wait this long for Wi-Fi to reconnect.
 const RESUME_GRACE: Duration = Duration::from_secs(60);
+/// How often a VPN-routed hotspot re-reads the VPN's DNS settings.
+const VPN_DNS_CHECK: Duration = Duration::from_secs(15);
 const BAD_FREQ_TTL: Duration = Duration::from_secs(600);
 const ADBLOCK_CHECK: Duration = Duration::from_secs(1800);
 const MARK_BASE: u32 = 0x4150_0000;
@@ -144,6 +146,9 @@ pub struct Session {
     sink: QuerySink,
     /// When the hotspot domain was last checked in the host resolver.
     zone_check: Option<Instant>,
+    vpn_dns: Option<sys::VpnDns>,
+    vpn_dns_check: Option<Instant>,
+    vpn_dns_route: Option<RouteMode>,
     mdns: NameCache,
     names_hosts: String,
     usable_freqs: Option<Vec<u32>>,
@@ -190,6 +195,27 @@ impl Session {
             h.stop().await;
         }
         self.clients.clear();
+    }
+
+    /// Follows the VPN's DNS while routing through it; a change rewrites dnsmasq's config.
+    async fn refresh_vpn_dns(&mut self) {
+        let route_changed = self.vpn_dns_route != Some(self.route);
+        if !route_changed && self.vpn_dns_check.is_some_and(|t| t.elapsed() < VPN_DNS_CHECK) {
+            return;
+        }
+        self.vpn_dns_check = Some(Instant::now());
+        self.vpn_dns_route = Some(self.route);
+        let wanted = self.route == RouteMode::Vpn && self.profile.vpn_dns && sys::iface_exists(&self.profile.vpn_iface);
+        let found = if wanted { sys::vpn_dns(&self.profile.vpn_iface).await } else { None };
+        if found == self.vpn_dns {
+            return;
+        }
+        match &found {
+            Some(v) => log::info!("{}: clients use the VPN's DNS: {}", self.profile.name, v.summary()),
+            None => log::info!("{}: clients use the profile's DNS servers", self.profile.name),
+        }
+        self.vpn_dns = found;
+        self.stop_dnsmasq().await;
     }
 
     async fn pause_for_sleep(&mut self) {
@@ -325,7 +351,7 @@ impl Session {
         let run_dir = self.run_dir.to_string_lossy().into_owned();
         let path = self.run_dir.join("dnsmasq.conf");
         self.sync_blocklist(adblock)?;
-        std::fs::write(&path, conf::dnsmasq(&self.profile, &self.ap_iface, &self.address, &run_dir))?;
+        std::fs::write(&path, conf::dnsmasq(&self.profile, &self.ap_iface, &self.address, &run_dir, self.vpn_dns.as_ref()))?;
         self.last_dns_check = None;
         let hosts = self.run_dir.join("names.hosts");
         if !hosts.exists() {
@@ -748,8 +774,10 @@ impl Daemon {
         if let Some(s) = self.sessions.get_mut(&p.name) {
             if only_service_changes(&s.profile, &p) {
                 let run_dir = s.run_dir.to_string_lossy().into_owned();
-                let conf_changed = conf::dnsmasq(&s.profile, &s.ap_iface, &s.address, &run_dir)
-                    != conf::dnsmasq(&p, &s.ap_iface, &s.address, &run_dir);
+                let vpn = s.vpn_dns.as_ref();
+                let conf_changed = conf::dnsmasq(&s.profile, &s.ap_iface, &s.address, &run_dir, vpn)
+                    != conf::dnsmasq(&p, &s.ap_iface, &s.address, &run_dir, vpn);
+                s.vpn_dns_check = None;
                 if s.route != p.route {
                     let old = s.mark();
                     s.route = p.route;
@@ -900,6 +928,9 @@ impl Daemon {
             dns_timeouts: 0,
             sink: QuerySink { source: name.to_string(), tx: self.query_tx.clone() },
             zone_check: None,
+            vpn_dns: None,
+            vpn_dns_check: None,
+            vpn_dns_route: None,
             mdns: NameCache::default(),
             names_hosts: String::new(),
             usable_freqs: None,
@@ -1023,6 +1054,7 @@ impl Daemon {
         let mut idle_stop = Vec::new();
         for n in names {
             let Some(mut s) = self.sessions.remove(&n) else { continue };
+            s.refresh_vpn_dns().await;
             self.reconcile(&mut s).await;
             if let Err(e) = s.ensure_routes().await {
                 log::warn!("{n}: routing: {e:#}");
@@ -1519,6 +1551,7 @@ impl Daemon {
             domain: s.profile.domain.clone(),
             adblock: s.profile.adblock,
             dns_problem: s.dns_problem.clone().filter(|_| s.state == SessionState::Running),
+            vpn_dns: s.vpn_dns.as_ref().map(sys::VpnDns::summary),
             wps_enabled: s.profile.wps,
             wps_state: s.wps_state.as_ref().map(|(st, _)| st.clone()),
             auto_off_in: s.profile.auto_off_minutes.and_then(|m| {
@@ -1595,6 +1628,7 @@ fn only_service_changes(old: &Profile, new: &Profile) -> bool {
         let mut p = p.clone();
         p.domain.clear();
         p.force_dns = false;
+        p.vpn_dns = false;
         p.adblock = false;
         p.auto_off_minutes = None;
         p.reservations.clear();

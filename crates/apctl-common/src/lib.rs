@@ -233,6 +233,10 @@ pub struct Profile {
     /// Redirect clients' plain DNS to the hotspot resolver and block DNS-over-TLS.
     #[serde(default = "default_true")]
     pub force_dns: bool,
+    /// While routing through the VPN, resolve like the host does: use the DNS servers and
+    /// domains configured for the VPN interface.
+    #[serde(default = "default_true")]
+    pub vpn_dns: bool,
     #[serde(default)]
     pub adblock: bool,
     /// Turn the hotspot off after this many minutes without any connected client.
@@ -300,6 +304,7 @@ impl Profile {
             yield_to_uplink: true,
             domain: default_domain(),
             force_dns: true,
+            vpn_dns: true,
             adblock: false,
             auto_off_minutes: None,
             wps: false,
@@ -613,6 +618,9 @@ pub struct SessionStatus {
     /// Why clients cannot resolve names right now, from the periodic DNS check.
     #[serde(default)]
     pub dns_problem: Option<String>,
+    /// The VPN's DNS in use for clients, e.g. "10.8.0.1 for corp.example".
+    #[serde(default)]
+    pub vpn_dns: Option<String>,
     #[serde(default)]
     pub wps_enabled: bool,
     /// "waiting", "connected", "timed out", "failed" or "cancelled" for the last WPS attempt.

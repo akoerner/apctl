@@ -2,6 +2,8 @@ use std::fmt::Write;
 use std::net::Ipv4Addr;
 
 use apctl_common::{freq_band, freq_to_channel, Band, Profile, Security};
+
+use crate::sys::VpnDns;
 use ipnet::Ipv4Net;
 
 pub fn hostapd(p: &Profile, ap_iface: &str, freq: u32, ctrl_dir: &str) -> String {
@@ -103,7 +105,8 @@ pub fn dhcp_range(net: &Ipv4Net) -> (Ipv4Addr, Ipv4Addr) {
 /// the AP's policy routing and firewall rules apply to them like to client traffic.
 /// The blocklist lives in `{run_dir}/blocklist.conf` (a servers-file, empty when ad blocking
 /// is off), so toggling or updating it only needs a SIGHUP.
-pub fn dnsmasq(p: &Profile, ap_iface: &str, address: &Ipv4Net, run_dir: &str) -> String {
+/// With `vpn`, names go to the VPN's servers as on the host: all of them, or only its domains.
+pub fn dnsmasq(p: &Profile, ap_iface: &str, address: &Ipv4Net, run_dir: &str, vpn: Option<&VpnDns>) -> String {
     let (start, end) = dhcp_range(address);
     let gw = address.addr();
     let dom = &p.domain;
@@ -119,8 +122,24 @@ pub fn dnsmasq(p: &Profile, ap_iface: &str, address: &Ipv4Net, run_dir: &str) ->
     line("cache-size=10000".into());
     line(format!("domain={dom}"));
     line(format!("local=/{dom}/"));
-    for d in &p.dns {
-        line(format!("server={d}@{gw}"));
+    match vpn {
+        Some(v) if v.default => {
+            for d in &v.servers {
+                line(format!("server={d}@{gw}"));
+            }
+        }
+        _ => {
+            for d in &p.dns {
+                line(format!("server={d}@{gw}"));
+            }
+        }
+    }
+    if let Some(v) = vpn {
+        for dom in &v.domains {
+            for d in &v.servers {
+                line(format!("server=/{dom}/{d}@{gw}"));
+            }
+        }
     }
     line(format!("host-record=gateway.{dom},gateway,{gw}"));
     for r in &p.dns_records {
@@ -134,6 +153,9 @@ pub fn dnsmasq(p: &Profile, ap_iface: &str, address: &Ipv4Net, run_dir: &str) ->
     line(format!("dhcp-range={start},{end},{},12h", address.netmask()));
     line(format!("dhcp-option=option:router,{gw}"));
     line(format!("dhcp-option=option:dns-server,{gw}"));
+    if let Some(v) = vpn.filter(|v| !v.search.is_empty()) {
+        line(format!("dhcp-option=option:domain-search,{dom},{}", v.search.join(",")));
+    }
     // Names of reserved devices are served from names.hosts, following where they are now.
     for r in &p.reservations {
         match &r.hostname {
@@ -191,7 +213,7 @@ mod tests {
         p.reservations.push(apctl_common::Reservation { mac: "00:1b:21:dd:ee:01".into(), ip: "10.77.0.50".parse().unwrap(), hostname: Some("nas".into()) });
         p.dns_records.push(apctl_common::DnsRecord { name: "printer".into(), ip: "192.168.1.9".parse().unwrap() });
         p.dns_records.push(apctl_common::DnsRecord { name: "nas.office".into(), ip: "192.168.1.10".parse().unwrap() });
-        let c = dnsmasq(&p, "apctl0", &"10.77.0.1/24".parse().unwrap(), "/run/apctl/t");
+        let c = dnsmasq(&p, "apctl0", &"10.77.0.1/24".parse().unwrap(), "/run/apctl/t", None);
         for want in [
             "server=1.1.1.1@10.77.0.1\n",
             "server=9.9.9.9@10.77.0.1\n",
@@ -206,7 +228,32 @@ mod tests {
         }
         assert!(!c.contains("port=0"));
         p.reservations.push(apctl_common::Reservation { mac: "ca:49:17:de:0b:79".into(), ip: "10.77.0.237".parse().unwrap(), hostname: Some("0xdeadc0de".into()) });
-        let c = dnsmasq(&p, "apctl0", &"10.77.0.1/24".parse().unwrap(), "/run/apctl/t");
+        let c = dnsmasq(&p, "apctl0", &"10.77.0.1/24".parse().unwrap(), "/run/apctl/t", None);
         assert!(c.contains("dhcp-host=0xdeadc0de,10.77.0.237\n"), "randomized MAC matches by name");
+    }
+
+    #[test]
+    fn dnsmasq_vpn_dns() {
+        let p = Profile::new("t", "x", "password123");
+        let addr = "10.77.0.1/24".parse().unwrap();
+        let split = VpnDns {
+            servers: vec!["10.8.0.1".parse().unwrap()],
+            domains: vec!["corp.example".into(), "internal".into()],
+            search: vec!["corp.example".into()],
+            default: false,
+        };
+        let c = dnsmasq(&p, "apctl0", &addr, "/r", Some(&split));
+        for want in [
+            "server=1.1.1.1@10.77.0.1\n",
+            "server=/corp.example/10.8.0.1@10.77.0.1\n",
+            "server=/internal/10.8.0.1@10.77.0.1\n",
+            "dhcp-option=option:domain-search,lan,corp.example\n",
+        ] {
+            assert!(c.contains(want), "missing {want}");
+        }
+        let full = VpnDns { servers: vec!["10.8.0.1".parse().unwrap()], default: true, ..Default::default() };
+        let c = dnsmasq(&p, "apctl0", &addr, "/r", Some(&full));
+        assert!(c.contains("server=10.8.0.1@10.77.0.1\n") && !c.contains("server=1.1.1.1"));
+        assert!(!c.contains("domain-search"));
     }
 }

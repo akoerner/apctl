@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -631,6 +631,118 @@ pub mod ipt {
     }
 }
 
+/// DNS settings of a VPN interface, as the host uses them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VpnDns {
+    pub servers: Vec<Ipv4Addr>,
+    /// Domains to send to the VPN's servers; `search` ones also complete short names.
+    pub domains: Vec<String>,
+    pub search: Vec<String>,
+    /// The VPN's servers answer every name, not only its domains.
+    pub default: bool,
+}
+
+impl VpnDns {
+    pub fn summary(&self) -> String {
+        let servers = self.servers.iter().map(Ipv4Addr::to_string).collect::<Vec<_>>().join(", ");
+        if self.default {
+            format!("{servers} for all names")
+        } else {
+            format!("{servers} for {}", self.domains.join(", "))
+        }
+    }
+
+    /// Nothing usable: no IPv4 server, or a split setup without domains.
+    fn usable(self) -> Option<Self> {
+        (!self.servers.is_empty() && (self.default || !self.domains.is_empty())).then_some(self)
+    }
+}
+
+/// Reads the VPN interface's DNS from systemd-resolved, then NetworkManager, then the
+/// wg-quick config, the same places the host's own lookups take it from.
+pub async fn vpn_dns(iface: &str) -> Option<VpnDns> {
+    if crate::host_dns::resolved_active().await {
+        let dns = run("resolvectl", &["dns", iface]).await.unwrap_or_default();
+        let domains = run("resolvectl", &["domain", iface]).await.unwrap_or_default();
+        let default_route = run("resolvectl", &["default-route", iface]).await.unwrap_or_default();
+        if let Some(v) = parse_resolved(&dns, &domains, &default_route).usable() {
+            return Some(v);
+        }
+    }
+    if has_program("nmcli").await {
+        if let Ok(out) = run("nmcli", &["-t", "-g", "IP4.DNS,IP4.DOMAIN", "device", "show", iface]).await {
+            if let Some(v) = parse_nm(&out).usable() {
+                return Some(v);
+            }
+        }
+    }
+    let conf = std::fs::read_to_string(format!("/etc/wireguard/{iface}.conf")).ok()?;
+    parse_wg_quick(&conf).usable()
+}
+
+fn ipv4_server(token: &str) -> Option<Ipv4Addr> {
+    let host = token.split('#').next()?;
+    host.parse().ok().or_else(|| host.parse::<SocketAddr>().ok().and_then(|sa| match sa.ip() {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(_) => None,
+    }))
+}
+
+/// `resolvectl` prints `Link 7 (wg0): 10.8.0.1 ...`; domains prefixed with `~` only route
+/// queries, `~.` makes the link answer everything.
+pub fn parse_resolved(dns: &str, domains: &str, default_route: &str) -> VpnDns {
+    let values = |out: &str| -> Vec<String> {
+        out.split_once("):").map(|(_, v)| v.split_whitespace().map(String::from).collect()).unwrap_or_default()
+    };
+    let mut v = VpnDns { servers: values(dns).iter().filter_map(|t| ipv4_server(t)).collect(), ..Default::default() };
+    for d in values(domains) {
+        match d.strip_prefix('~') {
+            Some(".") => v.default = true,
+            Some(r) => v.domains.push(r.trim_end_matches('.').to_string()),
+            None => {
+                v.domains.push(d.trim_end_matches('.').to_string());
+                v.search.push(d.trim_end_matches('.').to_string());
+            }
+        }
+    }
+    v.default |= values(default_route).first().is_some_and(|x| x == "yes") && v.domains.is_empty();
+    v
+}
+
+/// `nmcli -t -g IP4.DNS,IP4.DOMAIN` prints one line per field, values separated by ` | `.
+/// NetworkManager uses a VPN's servers for everything unless it lists domains.
+pub fn parse_nm(out: &str) -> VpnDns {
+    let mut lines = out.lines();
+    let split = |l: Option<&str>| -> Vec<String> {
+        l.unwrap_or("").split('|').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+    };
+    let servers = split(lines.next()).iter().filter_map(|t| ipv4_server(t)).collect();
+    let domains = split(lines.next());
+    VpnDns { servers, default: domains.is_empty(), search: domains.clone(), domains }
+}
+
+/// wg-quick's `DNS =` takes servers and search domains and makes them the only resolver.
+pub fn parse_wg_quick(conf: &str) -> VpnDns {
+    let mut v = VpnDns { default: true, ..Default::default() };
+    for line in conf.lines() {
+        let Some((k, val)) = line.split_once('=') else { continue };
+        if !k.trim().eq_ignore_ascii_case("dns") {
+            continue;
+        }
+        for t in val.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            match t.parse::<IpAddr>() {
+                Ok(IpAddr::V4(a)) => v.servers.push(a),
+                Ok(IpAddr::V6(_)) => {}
+                Err(_) => {
+                    v.domains.push(t.to_string());
+                    v.search.push(t.to_string());
+                }
+            }
+        }
+    }
+    v
+}
+
 pub mod nm {
     use super::*;
 
@@ -716,6 +828,19 @@ mod tests {
         assert_eq!(parse_combinations(USER_COMBOS), (true, Some(1)));
         let no_ap = "valid interface combinations:\n * #{ managed } <= 1, #{ P2P-client } <= 1,\n   total <= 2, #channels <= 1\n";
         assert_eq!(parse_combinations(no_ap), (false, None));
+        let v = parse_resolved("Link 7 (wg0): 10.8.0.1 fd00::1 10.8.0.2:53#dns.corp\n", "Link 7 (wg0): corp.example ~internal.\n", "Link 7 (wg0): yes\n");
+        assert_eq!(v.servers, vec![Ipv4Addr::new(10, 8, 0, 1), Ipv4Addr::new(10, 8, 0, 2)]);
+        assert_eq!((v.domains.clone(), v.search.clone(), v.default), (vec!["corp.example".into(), "internal".into()], vec!["corp.example".into()], false));
+        let full = parse_resolved("Link 7 (wg0): 10.8.0.1\n", "Link 7 (wg0): ~.\n", "Link 7 (wg0): yes\n");
+        assert!(full.default && full.domains.is_empty());
+        let implicit = parse_resolved("Link 7 (wg0): 10.8.0.1\n", "Link 7 (wg0):\n", "Link 7 (wg0): yes\n");
+        assert!(implicit.default);
+        assert!(parse_resolved("Link 7 (wg0):\n", "", "").usable().is_none());
+        let nm = parse_nm("10.8.0.1 | 10.8.0.2\ncorp.example\n");
+        assert_eq!((nm.servers.len(), nm.default, nm.domains.clone()), (2, false, vec!["corp.example".into()]));
+        assert!(parse_nm("10.8.0.1\n\n").default);
+        let wq = parse_wg_quick("[Interface]\nPrivateKey = x\nDNS = 10.8.0.1, fd00::1, corp.example\n[Peer]\n");
+        assert_eq!((wq.servers, wq.domains, wq.default), (vec![Ipv4Addr::new(10, 8, 0, 1)], vec!["corp.example".into()], true));
         assert_eq!(nm::parse_state("50 (connecting (configuring))\n"), Some(50));
         assert_eq!(nm::parse_state("100 (connected)"), Some(100));
         assert_eq!(nm::parse_state(""), None);
