@@ -25,7 +25,7 @@ Each hotspot gets a switch, a security rating and an expandable panel with its r
 - Hotspots run alongside the Wi-Fi client connection on cards that support it (most Intel cards), following the uplink's channel
 - Per-hotspot routing: `local` (no internet), `uplink`, or `vpn`, with a kill switch when the VPN drops
 - Turn internet off for the host itself while hotspot clients keep theirs
-- DHCP with fixed addresses, client hostnames resolvable as `<name>.<domain>` from clients and from the host
+- DHCP and DNS per hotspot: static IPs (reservations), device names as `<name>.<domain>` with your own domain, extra DNS records, resolvable from clients and the host
 - Pi-hole style ad blocking with popular lists, allow/block lists, automatic updates, statistics, and optional blocking for the host
 - QR codes, WPS push button and PIN, auto-off when idle
 - Security rating per profile (none / weak / strong), JSON import and export
@@ -145,16 +145,65 @@ apctl profile import profiles.json [--replace]
 
 The GUI has the same under the main menu. Exports contain passwords and are written with mode 0600. Conflicting subnets are reassigned on import.
 
-## Clients, names and fixed addresses
+## DNS and static IPs
+
+Each hotspot runs its own DHCP and DNS server (dnsmasq) on the gateway address, under a local domain you choose per profile (`lan` by default, any label works, e.g. `home` or `poop`).
+
+### Device names
+
+Every client is reachable as `<hostname>.<domain>`, from other clients and from the host:
 
 ```sh
-apctl clients home
-apctl lease pin home aa:bb:cc:dd:ee:ff --name phone   # keep its current address
-apctl lease add home aa:bb:cc:dd:ee:ff 10.77.0.50 --name nas
-apctl dns add home printer 192.168.1.9
+ping pixel.home
+ssh macbook-air.home
 ```
 
-Clients resolve each other as `<hostname>.<domain>`. With systemd-resolved, the host resolves those names too. Reservations for devices with randomized MACs also match by hostname.
+- The name comes from the device's DHCP request. Devices that send none (many Android phones) are looked up over mDNS, and the GUI shows which source was used.
+- Names follow the device: if a phone reconnects with a new address, its name points to the new one.
+- `gateway.<domain>` always resolves to the hotspot itself.
+- Reverse lookups (`10.77.0.20` to `pixel.home`) work too.
+
+### Static IPs
+
+Reserve an address so a device always gets the same IP, and optionally give it a name of your choice:
+
+- **GUI**: press the pin button on a connected client to keep the address it has now, or add entries under *Reserved addresses* in the profile editor.
+- **CLI**:
+
+  ```sh
+  apctl clients home                                     # connected devices with MAC, IP and name
+  apctl lease pin home 3c:22:fb:10:aa:01 --name pixel    # keep its current address
+  apctl lease add home a4:83:e7:2b:91:4c 10.77.0.5 --name nas
+  apctl lease list home
+  apctl lease rm home a4:83:e7:2b:91:4c
+  ```
+
+DHCP hands out addresses from `.10` upward, so `.2` to `.9` are free for reservations; any address in the hotspot's subnet works. Phones with a randomized ("private") MAC are matched by the name they send instead of the MAC, so keep that name for them (the pin button does). Changes only restart the DHCP/DNS server, not the hotspot; a connected device picks up a new address when it reconnects.
+
+### Extra DNS names
+
+Serve names for things that are not hotspot clients, such as a printer on your home network or a server behind the VPN:
+
+```sh
+apctl dns add home printer 192.168.1.9         # printer.home
+apctl dns add home nas.office 10.8.0.20        # names with a dot are used as given
+apctl dns list home
+apctl dns rm home printer
+```
+
+In the GUI these are under *DNS names* in the profile editor.
+
+### Upstream DNS and privacy
+
+Other lookups go to the profile's upstream servers (`--dns`, default `1.1.1.1, 9.9.9.9`), sent through the same route as the clients' traffic: over the VPN for `vpn`, directly for `uplink`, nowhere for `local` (local names still work). With `--force-dns true` (the default), devices with hard-coded DNS such as `8.8.8.8` are redirected to the hotspot resolver and DNS over TLS is blocked, so names, ad blocking and the VPN route apply to them too.
+
+```sh
+apctl profile set home --domain home --dns 9.9.9.9,149.112.112.112 --force-dns true
+```
+
+### From the host
+
+With systemd-resolved (default on Ubuntu and Fedora), apctl registers each hotspot's domain on its interface, so the host resolves `*.<domain>` through the hotspot and everything else as before. Without systemd-resolved, host names work when *Block ads on this computer* is on, which routes the host's lookups through apctl.
 
 ## Ad blocking
 
