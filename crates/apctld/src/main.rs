@@ -8,6 +8,7 @@ mod dbus;
 mod nft;
 mod proc;
 mod profiles;
+mod sleep;
 mod sys;
 
 use std::process::Stdio;
@@ -143,10 +144,11 @@ async fn main() -> Result<()> {
     let daemon = Arc::new(Mutex::new(d));
     let kick = Arc::new(Notify::new());
 
-    let _conn = dbus::serve(daemon.clone(), rx, kick.clone()).await?;
+    let conn = dbus::serve(daemon.clone(), rx, kick.clone()).await?;
     log::info!("apctld ready on the system bus as {}", apctl_common::BUS_NAME);
 
     tokio::spawn(watch_iw_events(kick.clone()));
+    tokio::spawn(sleep::watch(conn.clone(), daemon.clone(), kick.clone()));
     tokio::spawn(adblock_updates(daemon.clone(), update_rx));
     let loop_daemon = daemon.clone();
     let loop_kick = kick.clone();

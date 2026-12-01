@@ -648,6 +648,16 @@ pub mod nm {
         log::warn!("could not mark {iface} unmanaged in NetworkManager");
     }
 
+    /// True while NetworkManager is associating or configuring the device (states 40 to 90).
+    pub async fn activating(iface: &str) -> bool {
+        let Ok(out) = run("nmcli", &["-t", "-g", "GENERAL.STATE", "device", "show", iface]).await else { return false };
+        parse_state(&out).is_some_and(|n| (40..=90).contains(&n))
+    }
+
+    pub(super) fn parse_state(out: &str) -> Option<u32> {
+        out.trim().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    }
+
     pub async fn active_connection(iface: &str) -> Option<String> {
         let out = run("nmcli", &["-t", "-f", "UUID,DEVICE", "connection", "show", "--active"]).await.ok()?;
         out.lines().find_map(|l| {
@@ -706,6 +716,9 @@ mod tests {
         assert_eq!(parse_combinations(USER_COMBOS), (true, Some(1)));
         let no_ap = "valid interface combinations:\n * #{ managed } <= 1, #{ P2P-client } <= 1,\n   total <= 2, #channels <= 1\n";
         assert_eq!(parse_combinations(no_ap), (false, None));
+        assert_eq!(nm::parse_state("50 (connecting (configuring))\n"), Some(50));
+        assert_eq!(nm::parse_state("100 (connected)"), Some(100));
+        assert_eq!(nm::parse_state(""), None);
         let either = "valid interface combinations:\n\t * #{ managed, AP } <= 1,\n\t   total <= 1, #channels <= 1\n";
         assert_eq!(parse_combinations(either), (false, None));
         let shared_group = "valid interface combinations:\n\t * #{ managed, AP, mesh point } <= 2,\n\t   total <= 2, #channels <= 2\n";

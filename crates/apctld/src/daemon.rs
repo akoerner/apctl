@@ -26,6 +26,8 @@ const YIELD_WINDOW: Duration = Duration::from_secs(20);
 const FORCE_2G_WINDOW: Duration = Duration::from_secs(35);
 const YIELD_RETRY: Duration = Duration::from_secs(120);
 const MAX_IDLE_YIELDS: u32 = 3;
+/// After resume, hotspots on the uplink's card wait this long for Wi-Fi to reconnect.
+const RESUME_GRACE: Duration = Duration::from_secs(60);
 const BAD_FREQ_TTL: Duration = Duration::from_secs(600);
 const ADBLOCK_CHECK: Duration = Duration::from_secs(1800);
 const MARK_BASE: u32 = 0x4150_0000;
@@ -188,6 +190,18 @@ impl Session {
             h.stop().await;
         }
         self.clients.clear();
+    }
+
+    async fn pause_for_sleep(&mut self) {
+        self.stop_ap().await;
+        self.stop_dnsmasq().await;
+        self.prepared = None;
+        if !self.profile.dedicated && sys::iface_exists(&self.ap_iface) {
+            if let Err(e) = sys::run("iw", &["dev", &self.ap_iface, "del"]).await {
+                log::warn!("{}: removing {} before sleep: {e:#}", self.profile.name, self.ap_iface);
+            }
+        }
+        self.set(SessionState::Waiting, Some("paused while the computer sleeps".into()));
     }
 
     async fn stop_dnsmasq(&mut self) {
@@ -583,6 +597,8 @@ pub struct Daemon {
     nft_error: Option<String>,
     default_iface: Option<String>,
     has_nm: bool,
+    sleeping: bool,
+    resume_hold_until: Option<Instant>,
     status_tx: watch::Sender<Status>,
     pub adblock: Adblock,
     notes: HashMap<String, String>,
@@ -637,6 +653,8 @@ impl Daemon {
             nft_error: None,
             default_iface: None,
             has_nm,
+            sleeping: false,
+            resume_hold_until: None,
             status_tx,
         }
     }
@@ -973,7 +991,34 @@ impl Daemon {
         self.apply_network().await;
     }
 
+    /// Before sleep: stop every AP and remove the virtual AP interfaces, so the card resumes
+    /// with only its client connection and can scan and reconnect on any channel.
+    pub async fn suspend(&mut self) {
+        self.sleeping = true;
+        for s in self.sessions.values_mut() {
+            s.pause_for_sleep().await;
+        }
+        self.publish();
+    }
+
+    /// After resume: hotspots sharing the uplink's card stay off until Wi-Fi reconnects
+    /// or [`RESUME_GRACE`] passes. Repeats the teardown in case suspend was too quick for it.
+    pub async fn resume(&mut self) {
+        self.suspend().await;
+        self.sleeping = false;
+        self.resume_hold_until = Some(Instant::now() + RESUME_GRACE);
+        for s in self.sessions.values_mut() {
+            s.reset_attempts();
+            s.yield_until = None;
+            s.last_yield = None;
+            s.idle_yields = 0;
+        }
+    }
+
     pub async fn reconcile_all(&mut self) {
+        if self.sleeping {
+            return;
+        }
         let names: Vec<String> = self.sessions.keys().cloned().collect();
         let mut idle_stop = Vec::new();
         for n in names {
@@ -1073,6 +1118,12 @@ impl Daemon {
             s.reset_attempts();
         }
         s.bad_freqs.retain(|_, t| t.elapsed() < BAD_FREQ_TTL);
+        let shares_uplink = !s.profile.dedicated && !s.standalone;
+        if shares_uplink && self.resume_hold_until.is_some_and(|t| now < t) && sys::link(&iface).await.is_none() {
+            s.stop_ap().await;
+            s.set(SessionState::Waiting, Some("waiting for Wi-Fi to reconnect after sleep".into()));
+            return;
+        }
         if s.profile.dedicated {
             if s.prepared != sys::ifindex(&s.ap_iface) {
                 s.stop_ap().await;
@@ -1101,6 +1152,17 @@ impl Daemon {
         if link.is_some() {
             s.ever_linked = true;
             s.idle_yields = 0;
+        }
+
+        // Never hold the shared channel while NetworkManager is joining a network: with one
+        // channel per card, the AP would keep the connection from completing.
+        if link.is_none() && shares_uplink && self.has_nm && sys::nm::activating(&iface).await {
+            if s.hostapd.is_some() {
+                log::info!("{}: Wi-Fi is connecting, pausing the hotspot", s.profile.name);
+            }
+            s.stop_ap().await;
+            s.set(SessionState::Yielding, Some("paused while Wi-Fi connects".into()));
+            return;
         }
 
         if let Some(until) = s.yield_until {

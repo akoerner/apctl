@@ -143,7 +143,7 @@ apctl profile export -o profiles.json          # all, or name them
 apctl profile import profiles.json [--replace]
 ```
 
-In the GUI, use *Import profiles…* and *Export profiles…* in the main menu, or the export button on a hotspot's *Profile* row to export just that one. Exports contain passwords and are written with mode 0600. Conflicting subnets are reassigned on import.
+In the GUI, use *Import profiles…* and *Export profiles…* in the main menu, or *Export…* on a hotspot's *Profile* row or in its editor to export just that one (from the editor, including unsaved changes). Exports contain passwords and are written with mode 0600. Conflicting subnets are reassigned on import.
 
 ## DNS and static IPs
 
@@ -231,6 +231,7 @@ Other firewalls that drop forwarded traffic are reported as a warning in `apctl 
 ## Troubleshooting
 
 - **Logs**: `journalctl -u apctld -f` shows hostapd and dnsmasq output per hotspot.
+- **Sleep and resume**: hotspots stop before the computer sleeps. After resume, hotspots on the card that carries your Wi-Fi connection wait until it has reconnected (up to a minute) before starting again, and they also pause whenever NetworkManager is in the middle of connecting.
 - **Hotspot will not start**: `apctl ifaces` shows whether the radio can share its connection right now; `rfkill list` shows whether Wi-Fi is blocked.
 - **Device cannot see the network**: if the uplink is on 2.4 GHz channel 12 or 13, some devices only scan 1 to 11. On 5 GHz, use `--on-conflict force-2g` for 2.4 GHz-only devices.
 - **"Wrong password" on old devices**: try `--security legacy`, forget the network on the device, and check the log for `4-Way Handshake failed` (wrong key) or `EAPOL-Key timeout` (driver problem).

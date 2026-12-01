@@ -115,6 +115,7 @@ dependencies = [
  "anyhow",
  "apctl-common",
  "env_logger",
+ "futures-util",
  "ipnet",
  "libc",
  "log",

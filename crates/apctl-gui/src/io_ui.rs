@@ -21,24 +21,16 @@ pub fn export(ui: &Rc<Ui>) {
         return ui.toast("There are no profiles to export");
     }
     let ui = ui.clone();
-    glib::spawn_future_local(async move { write_bundle(&ui, names, "Export profiles", "apctl-profiles.json").await });
+    glib::spawn_future_local(async move { export_saved(&ui, names, "Export profiles").await });
 }
 
 pub fn export_one(ui: &Rc<Ui>, name: &str) {
     let (ui, name) = (ui.clone(), name.to_string());
-    glib::spawn_future_local(async move {
-        let file = format!("{name}.json");
-        write_bundle(&ui, vec![name], "Export profile", &file).await
-    });
+    glib::spawn_future_local(async move { export_saved(&ui, vec![name], "Export profile").await });
 }
 
-/// Writes the profiles as a bundle `apctl profile import` and the GUI can read. The file
-/// holds passwords, so it is readable by the owner only, also when replacing a file.
-async fn write_bundle(ui: &Rc<Ui>, names: Vec<String>, title: &str, initial: &str) {
+async fn export_saved(ui: &Rc<Ui>, names: Vec<String>, title: &str) {
     let Some(proxy) = ui.proxy() else { return };
-    let dialog = gtk::FileDialog::builder().title(title).initial_name(initial).filters(&json_filter()).build();
-    let Ok(file) = dialog.save_future(Some(&ui.window)).await else { return };
-    let Some(path) = file.path() else { return ui.toast("Choose a local file") };
     let mut profiles = Vec::new();
     for n in &names {
         match proxy.get_profile(n).await.map_err(|e| error_text(&e)).and_then(|s| parse::<Profile>(&s)) {
@@ -46,6 +38,23 @@ async fn write_bundle(ui: &Rc<Ui>, names: Vec<String>, title: &str, initial: &st
             Err(e) => return ui.toast(&e),
         }
     }
+    if let Some(msg) = save_bundle(&ui.window, profiles, title).await {
+        ui.toast(&msg);
+    }
+}
+
+/// Asks for a file and writes the profiles as a bundle that `apctl profile import` and the
+/// GUI read. The file holds passwords, so it is readable by the owner only, also when an
+/// existing file is replaced. Returns a message to show, or None when cancelled.
+pub async fn save_bundle(parent: &impl IsA<gtk::Window>, profiles: Vec<Profile>, title: &str) -> Option<String> {
+    let initial = match profiles.as_slice() {
+        [one] => format!("{}.json", one.name),
+        _ => "apctl-profiles.json".into(),
+    };
+    let dialog = gtk::FileDialog::builder().title(title).initial_name(initial).filters(&json_filter()).build();
+    let file = dialog.save_future(Some(parent)).await.ok()?;
+    let Some(path) = file.path() else { return Some("Choose a local file".into()) };
+    let names: Vec<String> = profiles.iter().map(|p| p.name.clone()).collect();
     let text = serde_json::to_string_pretty(&ProfileBundle::new(profiles)).unwrap_or_default();
     let res = {
         use std::io::Write;
@@ -61,11 +70,12 @@ async fn write_bundle(ui: &Rc<Ui>, names: Vec<String>, title: &str, initial: &st
                 f.write_all(text.as_bytes())
             })
     };
-    match (res, names.as_slice()) {
-        (Ok(()), [one]) => ui.toast(&format!("Exported '{one}'; the file contains its password")),
-        (Ok(()), _) => ui.toast(&format!("Exported {} profiles; the file contains passwords", names.len())),
-        (Err(e), _) => ui.toast(&format!("{}: {e}", path.display())),
-    }
+    let shown = path.file_name().map_or_else(|| path.display().to_string(), |f| f.to_string_lossy().into_owned());
+    Some(match (res, names.as_slice()) {
+        (Ok(()), [one]) => format!("Exported '{one}' to {shown}; it contains the password"),
+        (Ok(()), _) => format!("Exported {} profiles to {shown}; it contains passwords", names.len()),
+        (Err(e), _) => format!("{}: {e}", path.display()),
+    })
 }
 
 pub fn import(ui: &Rc<Ui>) {

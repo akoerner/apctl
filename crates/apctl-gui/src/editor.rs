@@ -529,64 +529,95 @@ fn show(ui: &Rc<Ui>, base: Profile, is_new: bool, ifs: Interfaces) {
         });
     });
 
+    // The profile as currently shown in the editor, for both Save and Export.
+    let collect = {
+        let ui = ui.clone();
+        Rc::new(move || -> Result<Profile, String> {
+            let err = Err::<Profile, String>;
+            let mut p = base.clone();
+            p.ssid = ssid.text().to_string();
+            if is_new {
+                let taken: Vec<String> = ui.status.borrow().as_ref().map(|s| s.profiles.iter().map(|p| p.name.clone()).collect()).unwrap_or_default();
+                p.name = slug(&p.ssid, &taken);
+            }
+            p.security = Security::ALL[security.selected() as usize];
+            p.passphrase = password.text().to_string();
+            p.hidden = hidden.is_active();
+            p.wps = wps.is_active();
+            p.dedicated = dedicated.is_active();
+            p.route = RouteMode::ALL[route.selected() as usize];
+            p.vpn_iface = vpn.text().trim().to_string();
+            p.dns = match dns
+                .text()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse::<Ipv4Addr>().map_err(|_| format!("invalid DNS server '{s}'")))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(d) => d,
+                Err(e) => return err(e),
+            };
+            let addr = address.text().trim().to_string();
+            p.address = if addr.is_empty() {
+                None
+            } else {
+                match addr.parse::<Ipv4Net>() {
+                    Ok(a) => Some(a),
+                    Err(_) => return err(format!("invalid address '{addr}', expected e.g. 10.77.0.1/24")),
+                }
+            };
+            p.isolate_clients = isolate.is_active();
+            p.max_clients = Some(max.value() as u32).filter(|n| *n > 0);
+            p.iface = iface_names.get(iface.selected() as usize).cloned().unwrap_or_default();
+            p.band = Band::ALL[band.selected() as usize];
+            p.channel = Some(channel.value() as u32).filter(|c| *c > 0);
+            p.on_conflict = ConflictPolicy::ALL[conflict.selected() as usize];
+            p.yield_to_uplink = yield_row.is_active();
+            let c = country.text().trim().to_ascii_uppercase();
+            p.country = (!c.is_empty()).then_some(c);
+            p.domain = domain.text().trim().to_ascii_lowercase();
+            p.force_dns = force_dns.is_active();
+            p.adblock = adblock.is_active();
+            p.auto_off_minutes = auto_off_vals.get(auto_off.selected() as usize).copied().filter(|m| *m > 0);
+            p.reservations = leases.borrow().clone();
+            p.dns_records = records.borrow().clone();
+
+            if let Err(e) = p.validate() {
+                if !(p.address.is_none() && e.contains("address")) {
+                    return err(e);
+                }
+            }
+            Ok(p)
+        })
+    };
+
+    if !is_new {
+        let export = gtk::Button::builder().label("Export…").tooltip_text("Save this profile to a JSON file").build();
+        header.pack_end(&export);
+        let (win, toasts, collect) = (win.clone(), toasts.clone(), collect.clone());
+        export.connect_clicked(move |_| {
+            let p = match collect() {
+                Ok(p) => p,
+                Err(e) => return toasts.add_toast(adw::Toast::new(&glib::markup_escape_text(&e))),
+            };
+            let (win, toasts) = (win.clone(), toasts.clone());
+            glib::spawn_future_local(async move {
+                if let Some(msg) = crate::io_ui::save_bundle(&win, vec![p], "Export profile").await {
+                    toasts.add_toast(adw::Toast::new(&glib::markup_escape_text(&msg)));
+                }
+            });
+        });
+    }
+
     let ui = ui.clone();
     let w = win.clone();
     save.connect_clicked(move |btn| {
         let err = |m: String| toasts.add_toast(adw::Toast::new(&glib::markup_escape_text(&m)));
-        let mut p = base.clone();
-        p.ssid = ssid.text().to_string();
-        if is_new {
-            let taken: Vec<String> = ui.status.borrow().as_ref().map(|s| s.profiles.iter().map(|p| p.name.clone()).collect()).unwrap_or_default();
-            p.name = slug(&p.ssid, &taken);
-        }
-        p.security = Security::ALL[security.selected() as usize];
-        p.passphrase = password.text().to_string();
-        p.hidden = hidden.is_active();
-        p.wps = wps.is_active();
-        p.dedicated = dedicated.is_active();
-        p.route = RouteMode::ALL[route.selected() as usize];
-        p.vpn_iface = vpn.text().trim().to_string();
-        p.dns = match dns
-            .text()
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.parse::<Ipv4Addr>().map_err(|_| format!("invalid DNS server '{s}'")))
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(d) => d,
+        let p = match collect() {
+            Ok(p) => p,
             Err(e) => return err(e),
         };
-        let addr = address.text().trim().to_string();
-        p.address = if addr.is_empty() {
-            None
-        } else {
-            match addr.parse::<Ipv4Net>() {
-                Ok(a) => Some(a),
-                Err(_) => return err(format!("invalid address '{addr}', expected e.g. 10.77.0.1/24")),
-            }
-        };
-        p.isolate_clients = isolate.is_active();
-        p.max_clients = Some(max.value() as u32).filter(|n| *n > 0);
-        p.iface = iface_names.get(iface.selected() as usize).cloned().unwrap_or_default();
-        p.band = Band::ALL[band.selected() as usize];
-        p.channel = Some(channel.value() as u32).filter(|c| *c > 0);
-        p.on_conflict = ConflictPolicy::ALL[conflict.selected() as usize];
-        p.yield_to_uplink = yield_row.is_active();
-        let c = country.text().trim().to_ascii_uppercase();
-        p.country = (!c.is_empty()).then_some(c);
-        p.domain = domain.text().trim().to_ascii_lowercase();
-        p.force_dns = force_dns.is_active();
-        p.adblock = adblock.is_active();
-        p.auto_off_minutes = auto_off_vals.get(auto_off.selected() as usize).copied().filter(|m| *m > 0);
-        p.reservations = leases.borrow().clone();
-        p.dns_records = records.borrow().clone();
-
-        if let Err(e) = p.validate() {
-            if !(p.address.is_none() && e.contains("address")) {
-                return err(e);
-            }
-        }
         let Some(proxy) = ui.proxy() else { return err("hotspot service unavailable".into()) };
         let json = serde_json::to_string(&p).unwrap_or_default();
         btn.set_sensitive(false);
