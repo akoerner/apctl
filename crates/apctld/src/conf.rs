@@ -6,6 +6,14 @@ use apctl_common::{freq_band, freq_to_channel, Band, Profile, Security};
 use crate::sys::VpnDns;
 use ipnet::Ipv4Net;
 
+pub const ACCEPT_FILE: &str = "accept.macs";
+pub const DENY_FILE: &str = "deny.macs";
+
+/// One MAC per line, as hostapd's accept/deny files expect.
+pub fn mac_file(macs: &[String]) -> String {
+    macs.iter().map(|m| format!("{m}\n")).collect()
+}
+
 pub fn hostapd(p: &Profile, ap_iface: &str, freq: u32, ctrl_dir: &str) -> String {
     let mut s = String::new();
     let band = freq_band(freq).unwrap_or(Band::G2);
@@ -34,6 +42,15 @@ pub fn hostapd(p: &Profile, ap_iface: &str, freq: u32, ctrl_dir: &str) -> String
     }
     kv("ignore_broadcast_ssid", &u8::from(p.hidden));
     kv("ap_isolate", &u8::from(p.isolate_clients));
+    // The lists live next to the control directory; they change at runtime through the
+    // control socket, and the files keep them across hostapd restarts.
+    let dir = std::path::Path::new(ctrl_dir).parent().unwrap_or(std::path::Path::new("."));
+    kv("macaddr_acl", &u8::from(p.mac_allow_only));
+    kv("accept_mac_file", &dir.join(ACCEPT_FILE).display());
+    kv("deny_mac_file", &dir.join(DENY_FILE).display());
+    if p.bridged {
+        kv("bridge", &p.bridge);
+    }
     if let Some(n) = p.max_clients {
         kv("max_num_sta", &n);
     }

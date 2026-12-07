@@ -7,6 +7,8 @@ use crate::Cmd;
 pub struct Tray {
     pub status: Option<Status>,
     pub window_visible: bool,
+    pub notifications: bool,
+    pub autostart: bool,
     pub tx: async_channel::Sender<Cmd>,
 }
 
@@ -280,8 +282,36 @@ impl ksni::Tray for Tray {
         );
         items.push(
             StandardItem {
+                label: "Data usage…".into(),
+                activate: Box::new(|t: &mut Self| t.send(Cmd::OpenUsage)),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
                 label: "Ad blocking…".into(),
                 activate: Box::new(|t: &mut Self| t.send(Cmd::OpenAdblock)),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let notes = self.notifications;
+        items.push(
+            CheckmarkItem {
+                label: "Notifications".into(),
+                checked: notes,
+                activate: Box::new(move |t: &mut Self| t.send(Cmd::SetNotifications(!notes))),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let login = self.autostart;
+        items.push(
+            CheckmarkItem {
+                label: "Start at login".into(),
+                checked: login,
+                activate: Box::new(move |t: &mut Self| t.send(Cmd::SetAutostart(!login))),
                 ..Default::default()
             }
             .into(),

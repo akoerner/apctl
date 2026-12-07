@@ -9,7 +9,7 @@ use gtk::{cairo, glib};
 use crate::Ui;
 
 /// Validated two-series palette (categorical slots 1 and 2), per color scheme.
-fn series_colors(dark: bool) -> [(f64, f64, f64); 2] {
+pub(crate) fn series_colors(dark: bool) -> [(f64, f64, f64); 2] {
     let hex = |h: u32| (((h >> 16) & 0xff) as f64 / 255.0, ((h >> 8) & 0xff) as f64 / 255.0, (h & 0xff) as f64 / 255.0);
     if dark {
         [hex(0x338ced), hex(0xe76624)]
@@ -28,13 +28,13 @@ fn fmt_count(n: u64) -> String {
 }
 
 /// Times of day for spans up to two days, weekday and date beyond that.
-fn fmt_time(t: u64, span: u64) -> String {
+pub(crate) fn fmt_time(t: u64, span: u64) -> String {
     let Ok(dt) = glib::DateTime::from_unix_local(t as i64) else { return String::new() };
     let f = if span > 2 * 86400 { "%a %d" } else { "%H:%M" };
     dt.format(f).map(|s| s.to_string()).unwrap_or_default()
 }
 
-fn fmt_bucket_start(t: u64, span: u64) -> String {
+pub(crate) fn fmt_bucket_start(t: u64, span: u64) -> String {
     let Ok(dt) = glib::DateTime::from_unix_local(t as i64) else { return String::new() };
     let f = if span > 2 * 86400 { "%a %d %H:%M" } else { "%H:%M" };
     dt.format(f).map(|s| s.to_string()).unwrap_or_default()
@@ -50,7 +50,7 @@ fn ago(t: u64) -> String {
     }
 }
 
-fn nice_max(v: u64) -> u64 {
+pub(crate) fn nice_max(v: u64) -> u64 {
     let v = v.max(4);
     let mag = 10u64.pow((v as f64).log10().floor() as u32);
     [1, 2, 4, 5, 10].iter().map(|m| m * mag).find(|c| *c >= v).unwrap_or(v)
@@ -70,9 +70,9 @@ struct Page {
     last_lists: RefCell<String>,
 }
 
-const CHART_LEFT: f64 = 44.0;
-const CHART_BOTTOM: f64 = 24.0;
-const CHART_TOP: f64 = 8.0;
+pub(crate) const CHART_LEFT: f64 = 44.0;
+pub(crate) const CHART_BOTTOM: f64 = 24.0;
+pub(crate) const CHART_TOP: f64 = 8.0;
 
 fn draw(area: &gtk::DrawingArea, cr: &cairo::Context, w: i32, h: i32, r: &MetricsReport, hover: Option<usize>) {
     let fg = area.color();
@@ -166,7 +166,7 @@ fn draw(area: &gtk::DrawingArea, cr: &cairo::Context, w: i32, h: i32, r: &Metric
     }
 }
 
-fn bucket_at(x: f64, width: i32, n: usize) -> Option<usize> {
+pub(crate) fn bucket_at(x: f64, width: i32, n: usize) -> Option<usize> {
     let plot_w = width as f64 - CHART_LEFT - 8.0;
     if x < CHART_LEFT || n == 0 || plot_w <= 0.0 {
         return None;

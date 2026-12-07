@@ -86,6 +86,7 @@ name = "apctl-common"
 version = "0.1.0"
 dependencies = [
  "ipnet",
+ "libc",
  "serde",
  "serde_json",
  "zbus",
@@ -104,6 +105,7 @@ dependencies = [
  "libadwaita",
  "libc",
  "qrcode",
+ "serde",
  "serde_json",
  "zbus",
 ]

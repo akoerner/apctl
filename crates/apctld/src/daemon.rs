@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use apctl_common::{
-    channel_to_freq, freq_band, freq_to_channel, Band, Client, ConflictPolicy, Link, Profile, RouteMode, SessionState,
-    SessionStatus, Sharing, Status,
+    channel_to_freq, freq_band, freq_to_channel, now_unix, Band, Client, ConflictPolicy, DeviceRule, Event, EventKind, Link,
+    Profile, RouteMode, SessionState, SessionStatus, Sharing, Status,
 };
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
@@ -17,11 +17,37 @@ use crate::metrics::Metrics;
 use crate::proc::QuerySink;
 use crate::profiles::{allocate_address, overlaps, Store};
 use crate::proc::{self, Managed};
-use crate::{conf, nft, sys};
+use crate::usage::{local_midnight, Usage};
+use crate::{conf, nft, sys, vpn};
 
 pub const MAX_SLOTS: u8 = 64;
-const RULE_PRIO_BASE: u32 = 10000;
+/// Below Tailscale's 5210-5270 and the rules other VPN clients add, so a hotspot's routing
+/// decides even when this computer itself sends everything through a VPN.
+const RULE_PRIO_BASE: u32 = 5100;
+/// Rules for devices with their own route come before their hotspot's rule.
+const DEVICE_PRIO_BASE: u32 = 5000;
+/// Where earlier versions put them; cleaned up on start.
+const LEGACY_PRIOS: [u32; 2] = [10000, 9000];
+/// The main table without routes through VPNs, for "uplink, bypassing the VPN".
+const UPLINK_TABLE: u32 = 6099;
+const DEVICE_MARK_VPN: u32 = 0x4151_0000;
+const DEVICE_MARK_MAIN: u32 = 0x4152_0000;
+/// A device gone this long counts as disconnected; shorter gaps are reconnects.
+const LEAVE_GRACE: Duration = Duration::from_secs(60);
+const PROBLEM_REPEAT: Duration = Duration::from_secs(600);
+const USAGE_SAVE: Duration = Duration::from_secs(300);
 const TABLE_BASE: u32 = 6100;
+
+pub fn is_our_table(t: &str) -> bool {
+    t.parse::<u32>().is_ok_and(|t| t == UPLINK_TABLE || (TABLE_BASE..TABLE_BASE + MAX_SLOTS as u32).contains(&t))
+}
+
+/// What hotspot routing depends on outside the hotspot.
+#[derive(Clone, Default)]
+pub struct NetCtx {
+    pub lan: Vec<(String, Ipv4Net)>,
+    pub vpns: Vec<vpn::Tunnel>,
+}
 const YIELD_WINDOW: Duration = Duration::from_secs(20);
 const FORCE_2G_WINDOW: Duration = Duration::from_secs(35);
 const YIELD_RETRY: Duration = Duration::from_secs(120);
@@ -114,7 +140,27 @@ impl RestoreAction {
     }
 }
 
+/// What a session remembers to notice changes: joins and leaves, state, VPN, counters.
+#[derive(Default)]
+struct Tracking {
+    outbox: Vec<Event>,
+    announced: bool,
+    last_problem: Option<(String, Instant)>,
+    vpn_up: Option<bool>,
+    present: Vec<String>,
+    leaving: HashMap<String, Instant>,
+    /// Devices on their first connection to this hotspot.
+    fresh: std::collections::HashSet<String>,
+    /// MAC lists hostapd has now: (allowed, blocked).
+    acl: Option<(Vec<String>, Vec<String>)>,
+    blocked_seen: HashMap<String, Instant>,
+    /// Device routing rules in place: (mark, table).
+    dev_rules: Vec<(u32, String)>,
+    table_used: bool,
+}
+
 pub struct Session {
+    x: Tracking,
     pub profile: Profile,
     pub slot: u8,
     pub ap_iface: String,
@@ -126,7 +172,8 @@ pub struct Session {
     hostapd_events: Option<mpsc::UnboundedReceiver<String>>,
     wps_state: Option<(String, Instant)>,
     dnsmasq: Option<Managed>,
-    rule_route: Option<RouteMode>,
+    /// Rules at the hotspot priority as (selector, table); None forces a rewrite.
+    rules: Option<Vec<(String, String)>>,
     uplink: Option<Link>,
     had_link: bool,
     ever_linked: bool,
@@ -177,8 +224,94 @@ impl Session {
                 None => log::info!("{}: {:?}", self.profile.name, state),
             }
         }
+        if state == SessionState::Running && !self.x.announced {
+            self.x.announced = true;
+            let body = format!("\"{}\" is on", self.profile.ssid);
+            self.event(EventKind::HotspotStarted, None, "Hotspot started", body);
+        }
+        if state == SessionState::Error {
+            // Retry countdowns would make every message new; compare without them.
+            let m = msg.clone().unwrap_or_default();
+            let key = m.split("; retrying").next().unwrap_or_default().to_string();
+            if self.x.last_problem.as_ref().is_none_or(|(k, t)| *k != key || t.elapsed() >= PROBLEM_REPEAT) {
+                self.x.last_problem = Some((key, Instant::now()));
+                self.event(EventKind::HotspotProblem, None, "Hotspot problem", m);
+            }
+        }
         self.state = state;
         self.message = msg;
+    }
+
+    fn event(&mut self, kind: EventKind, mac: Option<&str>, title: &str, body: String) {
+        self.x.outbox.push(Event {
+            kind,
+            profile: Some(self.profile.name.clone()),
+            mac: mac.map(String::from),
+            title: format!("{} · {}", title, self.profile.name),
+            body,
+        });
+    }
+
+    fn device_mark(&self, route: RouteMode) -> Option<u32> {
+        match route {
+            RouteMode::Vpn => Some(DEVICE_MARK_VPN | self.slot as u32),
+            RouteMode::Uplink => Some(DEVICE_MARK_MAIN | self.slot as u32),
+            RouteMode::Local => None,
+        }
+    }
+
+    fn device_prio(&self) -> u32 {
+        DEVICE_PRIO_BASE + self.slot as u32
+    }
+
+    /// Devices sending through a route other than the hotspot's.
+    fn routed_devices(&self) -> impl Iterator<Item = (&DeviceRule, RouteMode)> {
+        let now = now_unix();
+        self.profile
+            .devices
+            .iter()
+            .filter(move |d| !d.paused(now))
+            .filter_map(|d| d.route.filter(|r| *r != RouteMode::Local).map(|r| (d, r)))
+    }
+
+    /// The VPN table also serves devices that use the VPN on a hotspot routed otherwise.
+    fn needs_vpn_table(&self) -> bool {
+        self.route == RouteMode::Vpn || self.routed_devices().any(|(_, r)| r == RouteMode::Vpn)
+    }
+
+    fn tunnel<'a>(&self, vpns: &'a [vpn::Tunnel]) -> Option<&'a vpn::Tunnel> {
+        vpn::find(vpns, &self.profile.vpn_iface)
+    }
+
+    /// Writes hostapd's MAC lists and, while it runs, pushes changes into it. Devices no
+    /// longer allowed are disconnected.
+    async fn apply_acl(&mut self) {
+        let allowed = self.profile.allowed_macs.clone();
+        let blocked = self.profile.blocked_macs.clone();
+        let _ = write_private(&self.run_dir.join(conf::ACCEPT_FILE), &conf::mac_file(&allowed));
+        let _ = write_private(&self.run_dir.join(conf::DENY_FILE), &conf::mac_file(&blocked));
+        if self.hostapd.is_none() || self.x.acl.as_ref() == Some(&(allowed.clone(), blocked.clone())) {
+            return;
+        }
+        let mut cmds = vec!["DENY_ACL CLEAR".to_string(), "ACCEPT_ACL CLEAR".to_string()];
+        cmds.extend(blocked.iter().map(|m| format!("DENY_ACL ADD_MAC {m}")));
+        cmds.extend(allowed.iter().map(|m| format!("ACCEPT_ACL ADD_MAC {m}")));
+        for c in &cmds {
+            if let Err(e) = self.hostapd_cmd(c).await {
+                log::warn!("{}: {c}: {e:#}", self.profile.name);
+            }
+        }
+        let kick: Vec<String> = self
+            .clients
+            .iter()
+            .map(|c| c.mac.clone())
+            .filter(|m| self.profile.is_blocked(m) || (self.profile.mac_allow_only && !self.profile.is_allowed(m)))
+            .collect();
+        for m in kick {
+            log::info!("{}: disconnecting {m}, not allowed by the MAC filter", self.profile.name);
+            let _ = self.hostapd_cmd(&format!("DEAUTHENTICATE {m}")).await;
+        }
+        self.x.acl = Some((allowed, blocked));
     }
     fn reset_attempts(&mut self) {
         self.failures = 0;
@@ -245,9 +378,11 @@ impl Session {
         let _ = sys::run("ip", &["link", "set", &iface, "down"]).await;
         let _ = sys::run("iw", &["dev", &iface, "set", "type", "__ap"]).await;
         sys::run("ip", &["addr", "flush", "dev", &iface]).await?;
-        sys::run("ip", &["addr", "add", &self.address.to_string(), "dev", &iface]).await?;
+        if !self.profile.bridged {
+            sys::run("ip", &["addr", "add", &self.address.to_string(), "dev", &iface]).await?;
+        }
         self.prepared = sys::ifindex(&iface);
-        self.rule_route = None;
+        self.rules = None;
         log::info!("{}: using {iface} as a dedicated access point", self.profile.name);
         Ok(())
     }
@@ -264,8 +399,10 @@ impl Session {
         }
         let addr = self.address.to_string();
         sys::run("ip", &["addr", "flush", "dev", &self.ap_iface]).await?;
-        sys::run("ip", &["addr", "add", &addr, "dev", &self.ap_iface]).await?;
-        self.rule_route = None;
+        if !self.profile.bridged {
+            sys::run("ip", &["addr", "add", &addr, "dev", &self.ap_iface]).await?;
+        }
+        self.rules = None;
         Ok(())
     }
 
@@ -363,6 +500,9 @@ impl Session {
     }
 
     async fn start_ap(&mut self, freq: u32) -> Result<()> {
+        self.x.acl = None;
+        self.apply_acl().await;
+        self.x.acl = Some((self.profile.allowed_macs.clone(), self.profile.blocked_macs.clone()));
         let ctrl = self.run_dir.join("hostapd");
         let path = self.run_dir.join("hostapd.conf");
         let body = conf::hostapd(&self.profile, &self.ap_iface, freq, &ctrl.to_string_lossy());
@@ -374,58 +514,89 @@ impl Session {
         Ok(())
     }
 
-    /// Keeps the policy routing for the current mode in place. Routes bound to the AP
-    /// interface vanish whenever hostapd takes it down, so this runs every tick.
-    async fn ensure_routes(&mut self) -> Result<()> {
+    /// Keeps the policy routing for the current mode in place. Routes bound to the AP or
+    /// VPN interface vanish whenever it goes down, so this runs every tick.
+    ///
+    /// The hotspot's own table holds its subnet, home network routes and the VPN's routes in
+    /// front of an unreachable default, so nothing leaks past a VPN that drops.
+    async fn ensure_routes(&mut self, net: &NetCtx) -> Result<()> {
         let prio = self.prio().to_string();
         let table = self.table().to_string();
+        let uplink = UPLINK_TABLE.to_string();
         let subnet = self.address.trunc().to_string();
-        let have_rule = sys::rule_priorities().await.contains(&self.prio());
+        let prios = sys::rule_priorities().await;
+        let bridged = self.profile.bridged;
+        let lan: Vec<(String, Ipv4Net)> =
+            if self.profile.home_network { net.lan.iter().map(|(i, n)| (i.clone(), n.trunc())).collect() } else { Vec::new() };
+        let use_table = !bridged && (self.needs_vpn_table() || (self.route == RouteMode::Local && !lan.is_empty()));
 
-        if self.route == RouteMode::Local {
-            if have_rule {
-                del_rules(self.prio()).await;
+        let mut want_rules: Vec<(String, String)> = Vec::new();
+        if !bridged {
+            // Replies to devices must not follow a VPN's catch-all rule (Tailscale exit nodes).
+            want_rules.push((format!("to {subnet}"), "main".into()));
+            match self.route {
+                RouteMode::Vpn => want_rules.push((format!("from {subnet}"), table.clone())),
+                RouteMode::Uplink => want_rules.push((format!("from {subnet}"), uplink.clone())),
+                RouteMode::Local if use_table => want_rules.push((format!("from {subnet}"), table.clone())),
+                RouteMode::Local => {}
             }
-            if self.rule_route.take().is_some() {
+        }
+        if self.rules.as_ref() != Some(&want_rules) || prios.contains(&self.prio()) == want_rules.is_empty() {
+            del_rules(self.prio()).await;
+            for (sel, lookup) in &want_rules {
+                let mut args = vec!["rule", "add"];
+                args.extend(sel.split_whitespace());
+                args.extend(["lookup", lookup.as_str(), "priority", prio.as_str()]);
+                sys::run("ip", &args).await?;
+            }
+            self.rules = Some(want_rules);
+        }
+
+        let mut want_dev: Vec<(u32, String)> = if bridged {
+            Vec::new()
+        } else {
+            self.routed_devices()
+                .filter_map(|(_, r)| Some((self.device_mark(r)?, if r == RouteMode::Vpn { table.clone() } else { uplink.clone() })))
+                .collect()
+        };
+        want_dev.sort();
+        want_dev.dedup();
+        if want_dev != self.x.dev_rules || prios.contains(&self.device_prio()) == want_dev.is_empty() {
+            del_rules(self.device_prio()).await;
+            let dprio = self.device_prio().to_string();
+            for (mark, lookup) in &want_dev {
+                sys::run("ip", &["rule", "add", "fwmark", &format!("{mark:#x}"), "lookup", lookup, "priority", &dprio]).await?;
+            }
+            self.x.dev_rules = want_dev;
+        }
+
+        if !use_table {
+            if self.x.table_used {
                 let _ = sys::run("ip", &["route", "flush", "table", &table]).await;
+                self.x.table_used = false;
             }
             return Ok(());
         }
-
-        let lookup = if self.route == RouteMode::Vpn { table.as_str() } else { "main" };
-        if !have_rule || self.rule_route != Some(self.route) {
-            del_rules(self.prio()).await;
-            if self.rule_route == Some(RouteMode::Vpn) {
-                let _ = sys::run("ip", &["route", "flush", "table", &table]).await;
-            }
-            sys::run("ip", &["rule", "add", "from", &subnet, "lookup", lookup, "priority", &prio]).await?;
-            self.rule_route = Some(self.route);
+        self.x.table_used = true;
+        let mut want = vec![
+            sys::RouteSpec { typ: Some("unreachable".into()), dev: None, metric: 4096, ..sys::RouteSpec::dev("default", "") },
+            sys::RouteSpec::dev(subnet.clone(), self.ap_iface.clone()),
+        ];
+        for (dev, n) in &lan {
+            want.push(sys::RouteSpec::dev(n.to_string(), dev.clone()));
         }
-
-        if self.route == RouteMode::Vpn {
-            let out = sys::run("ip", &["-j", "-4", "route", "show", "table", &table]).await.unwrap_or_default();
-            let routes: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
-            let routes = routes.as_array().cloned().unwrap_or_default();
-            let has = |dst: &str, typ: Option<&str>, dev: Option<&str>| {
-                routes.iter().any(|r| {
-                    r.get("dst").and_then(|v| v.as_str()) == Some(dst)
-                        && typ.is_none_or(|t| r.get("type").and_then(|v| v.as_str()) == Some(t))
-                        && dev.is_none_or(|d| r.get("dev").and_then(|v| v.as_str()) == Some(d))
-                })
-            };
-            if !has("default", Some("unreachable"), None) {
-                sys::run("ip", &["route", "replace", "unreachable", "default", "metric", "4096", "table", &table]).await?;
-            }
-            if sys::iface_exists(&self.ap_iface) && !has(&subnet, None, Some(&self.ap_iface)) {
-                let _ = sys::run("ip", &["route", "replace", &subnet, "dev", &self.ap_iface, "table", &table]).await;
-            }
-            let vpn = &self.profile.vpn_iface;
-            if sys::iface_exists(vpn) && !has("default", None, Some(vpn)) {
-                if let Err(e) = sys::run("ip", &["route", "replace", "default", "dev", vpn, "table", &table]).await {
-                    log::debug!("{e:#}");
+        if self.needs_vpn_table() {
+            if let Some(t) = self.tunnel(&net.vpns).filter(|t| t.admin_up) {
+                let via = |g: Option<std::net::Ipv4Addr>| g.map(|g| g.to_string());
+                if t.full {
+                    want.push(sys::RouteSpec { via: via(t.gateway), ..sys::RouteSpec::dev("default", t.name.clone()) });
+                }
+                for r in t.nets.iter().filter(|r| !lan.iter().any(|(_, n)| *n == r.dst)) {
+                    want.push(sys::RouteSpec { via: via(r.gateway), ..sys::RouteSpec::dev(r.dst.to_string(), t.name.clone()) });
                 }
             }
         }
+        sys::sync_table(&table, &want).await;
         Ok(())
     }
 
@@ -450,7 +621,20 @@ impl Session {
     /// Applies hostapd's WPS events; a push-button window lasts two minutes.
     fn drain_hostapd_events(&mut self) {
         let Some(rx) = self.hostapd_events.as_mut() else { return };
+        let mut lines = Vec::new();
         while let Ok(line) = rx.try_recv() {
+            lines.push(line);
+        }
+        for line in &lines {
+            if let Some(mac) = denied_station(line) {
+                if self.x.blocked_seen.get(&mac).is_none_or(|t| t.elapsed() >= PROBLEM_REPEAT) {
+                    self.x.blocked_seen.insert(mac.clone(), Instant::now());
+                    let why = if self.profile.is_blocked(&mac) { "is blocked" } else { "is not on the allowed list" };
+                    self.event(EventKind::DeviceBlocked, Some(&mac), "Device turned away", format!("{mac} tried to join but {why}"));
+                }
+            }
+        }
+        for line in lines {
             let state = if line.contains("WPS-SUCCESS") || line.contains("WPS-REG-SUCCESS") {
                 "connected"
             } else if line.contains("WPS-TIMEOUT") {
@@ -481,14 +665,26 @@ impl Session {
         }
     }
 
-    async fn refresh_clients(&mut self) {
+    async fn refresh_clients(&mut self, usage: &mut Usage) {
         if self.hostapd.is_none() {
             self.clients.clear();
             return;
         }
-        let stations = sys::station_macs(&self.ap_iface).await;
+        let stations = sys::stations(&self.ap_iface).await;
+        let now = now_unix();
+        for st in &stations {
+            usage.observe(&self.profile.name, &st.mac, st.tx_bytes, st.rx_bytes, now);
+        }
+        let present: Vec<String> = stations.iter().map(|st| st.mac.clone()).collect();
+        usage.forget_absent(&self.profile.name, &present);
         let leases = std::fs::read_to_string(self.run_dir.join("leases")).unwrap_or_default();
         self.clients = sys::clients(stations, &leases);
+        if self.profile.bridged {
+            let neigh = sys::neighbors(&self.profile.bridge).await;
+            for c in &mut self.clients {
+                c.ip = neigh.iter().find(|(m, _)| *m == c.mac).map(|(_, ip)| *ip);
+            }
+        }
         let mut extra_names = String::new();
         let mut cache = self.mdns.lock().expect("mdns cache");
         let mut live: Vec<(String, std::net::Ipv4Addr)> = Vec::new();
@@ -525,8 +721,10 @@ impl Session {
             }
             c.name_source = name.as_ref().map(|_| source.to_string());
             c.hostname = name;
+            c.rule = self.profile.device(&c.mac).cloned();
         }
         drop(cache);
+        self.track_presence(usage);
         // Connected devices resolve to their current address; reserved names of absent
         // devices fall back to the reserved address.
         for r in &self.profile.reservations {
@@ -547,6 +745,48 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// Turns changes in the client list into join, new-device and leave events.
+    fn track_presence(&mut self, usage: &mut Usage) {
+        let now = Instant::now();
+        let current: Vec<String> = self.clients.iter().map(|c| c.mac.clone()).collect();
+        let joined: Vec<usize> = (0..self.clients.len()).filter(|i| !self.x.present.contains(&self.clients[*i].mac)).collect();
+        for i in joined {
+            let mac = self.clients[i].mac.clone();
+            let back = self.x.leaving.remove(&mac).is_some();
+            let fresh = usage.first_join(&self.profile.name, &mac);
+            if fresh {
+                self.x.fresh.insert(mac.clone());
+            }
+            if back {
+                continue;
+            }
+            let who = describe(&self.clients[i]);
+            if fresh {
+                self.event(EventKind::NewDevice, Some(&mac), "New device", format!("{who} joined for the first time"));
+            } else {
+                self.event(EventKind::DeviceConnected, Some(&mac), "Device connected", who);
+            }
+        }
+        for c in &mut self.clients {
+            if let Some(n) = &c.hostname {
+                usage.set_name(&self.profile.name, &c.mac, n);
+            }
+            c.new_device = self.x.fresh.contains(&c.mac);
+        }
+        for gone in self.x.present.iter().filter(|m| !current.contains(m)) {
+            self.x.leaving.entry(gone.clone()).or_insert(now);
+        }
+        let left: Vec<String> = self.x.leaving.iter().filter(|(_, t)| t.elapsed() >= LEAVE_GRACE).map(|(m, _)| m.clone()).collect();
+        for mac in left {
+            self.x.leaving.remove(&mac);
+            self.x.fresh.remove(&mac);
+            let name = usage.name(&self.profile.name, &mac);
+            let who = name.map_or(mac.clone(), |n| format!("{n} ({mac})"));
+            self.event(EventKind::DeviceDisconnected, Some(&mac), "Device disconnected", who);
+        }
+        self.x.present = current;
     }
 
     async fn default_freq(&mut self) -> u32 {
@@ -587,12 +827,39 @@ impl Session {
     }
 }
 
+fn describe(c: &Client) -> String {
+    let name = c.hostname.clone().unwrap_or_else(|| "A device".into());
+    match c.ip {
+        Some(ip) => format!("{name} ({}, {ip})", c.mac),
+        None => format!("{name} ({})", c.mac),
+    }
+}
+
+/// hostapd reports MAC-filter refusals as "... STA <mac> ... not allowed ..." or
+/// "Station <mac> not allowed to authenticate", depending on the version.
+fn denied_station(line: &str) -> Option<String> {
+    let l = line.to_ascii_lowercase();
+    if !(l.contains("not allowed") || l.contains("denied") || l.contains("rejected by acl")) {
+        return None;
+    }
+    l.split(|c: char| c.is_whitespace() || c == ',' || c == '=')
+        .find_map(|w| apctl_common::normalize_mac(w).filter(|m| m.len() == 17 && w.len() == 17))
+}
+
 fn write_private(path: &std::path::Path, body: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
     f.write_all(body.as_bytes())?;
     Ok(())
+}
+
+async fn uplink_routes(vpns: &[vpn::Tunnel]) -> Vec<sys::RouteSpec> {
+    let names: Vec<&str> = vpns.iter().map(|t| t.name.as_str()).collect();
+    let mut want: Vec<sys::RouteSpec> =
+        sys::table_routes("main").await.into_iter().filter(|r| r.dev.as_deref().is_none_or(|d| !names.contains(&d))).collect();
+    want.sort();
+    want
 }
 
 async fn del_rules(prio: u32) {
@@ -619,12 +886,17 @@ pub struct Daemon {
     fw_zone_wanted: Vec<String>,
     fw_zone_added: Vec<String>,
     fw_zone_check: Option<Instant>,
+    fw_zone_errors: Vec<String>,
+    input_patches: Vec<String>,
+    input_check: Option<Instant>,
     last_fw_check: Option<Instant>,
     nft_error: Option<String>,
     default_iface: Option<String>,
     has_nm: bool,
     sleeping: bool,
     resume_hold_until: Option<Instant>,
+    relay: crate::bcast_relay::Relay,
+    reflector: crate::reflect::Reflector,
     status_tx: watch::Sender<Status>,
     pub adblock: Adblock,
     notes: HashMap<String, String>,
@@ -634,6 +906,14 @@ pub struct Daemon {
     pub host: HostDns,
     last_metrics_save: Instant,
     last_adblock_check: Option<Instant>,
+    pub usage: Usage,
+    last_usage_save: Instant,
+    event_tx: mpsc::UnboundedSender<Event>,
+    /// Home network and VPNs, refreshed every tick.
+    net: NetCtx,
+    vpn_scan: vpn::Scanner,
+    /// Routes copied into UPLINK_TABLE, while any hotspot routes.
+    uplink_routes: Option<Vec<sys::RouteSpec>>,
 }
 
 impl Daemon {
@@ -642,6 +922,7 @@ impl Daemon {
         status_tx: watch::Sender<Status>,
         update_tx: mpsc::UnboundedSender<bool>,
         query_tx: mpsc::UnboundedSender<(String, String)>,
+        event_tx: mpsc::UnboundedSender<Event>,
     ) -> Self {
         let store = Store::new(paths.profiles.clone());
         let profiles = store.load_all();
@@ -652,7 +933,14 @@ impl Daemon {
         }
         let adblock = Adblock::load(paths.config.join("adblock.toml"), paths.state.join("adblock"));
         let metrics = Metrics::load(&paths.state.join("metrics.json"), crate::adblock::now());
+        let usage = Usage::load(&paths.state.join("usage.json"));
         Daemon {
+            usage,
+            last_usage_save: Instant::now(),
+            event_tx,
+            net: NetCtx::default(),
+            vpn_scan: vpn::Scanner::default(),
+            uplink_routes: None,
             adblock,
             notes: HashMap::new(),
             update_tx,
@@ -675,12 +963,17 @@ impl Daemon {
             fw_zone_wanted: Vec::new(),
             fw_zone_added: Vec::new(),
             fw_zone_check: None,
+            fw_zone_errors: Vec::new(),
+            input_patches: Vec::new(),
+            input_check: None,
             last_fw_check: None,
             nft_error: None,
             default_iface: None,
             has_nm,
             sleeping: false,
             resume_hold_until: None,
+            relay: Default::default(),
+            reflector: Default::default(),
             status_tx,
         }
     }
@@ -690,11 +983,19 @@ impl Daemon {
         let _ = std::fs::create_dir_all(&self.paths.run);
         let _ = sys::run("nft", &["delete", "table", "inet", nft::TABLE]).await;
         sys::ipt::remove().await;
+        sys::ipt::remove_input().await;
+        sys::nft_patch::remove(sys::nft_patch::Hook::Input).await;
+        sys::nft_patch::remove(sys::nft_patch::Hook::Forward).await;
         sys::firewalld::remove_stale().await;
-        let range = RULE_PRIO_BASE..RULE_PRIO_BASE + MAX_SLOTS as u32;
-        for p in sys::rule_priorities().await.into_iter().filter(|p| range.contains(p)) {
+        let ranges: Vec<std::ops::Range<u32>> = [RULE_PRIO_BASE, DEVICE_PRIO_BASE]
+            .into_iter()
+            .chain(LEGACY_PRIOS)
+            .map(|b| b..b + MAX_SLOTS as u32)
+            .collect();
+        for p in sys::rule_priorities().await.into_iter().filter(|p| ranges.iter().any(|r| r.contains(p))) {
             del_rules(p).await;
         }
+        let _ = sys::run("ip", &["route", "flush", "table", &UPLINK_TABLE.to_string()]).await;
         for t in TABLE_BASE..TABLE_BASE + MAX_SLOTS as u32 {
             let _ = sys::run("ip", &["route", "flush", "table", &t.to_string()]).await;
         }
@@ -784,6 +1085,12 @@ impl Daemon {
                     s.route_gen = s.route_gen.wrapping_add(1);
                     flush_flows(old).await;
                 }
+                let touched: Vec<std::net::Ipv4Addr> = s
+                    .clients
+                    .iter()
+                    .filter(|c| s.profile.device(&c.mac) != p.device(&c.mac))
+                    .filter_map(|c| c.ip)
+                    .collect();
                 let moved: Vec<String> = s
                     .clients
                     .iter()
@@ -794,7 +1101,12 @@ impl Daemon {
                     .collect();
                 s.profile = p.clone();
                 s.zone_check = None;
-                s.ensure_routes().await?;
+                s.apply_acl().await;
+                let net = self.net.clone();
+                s.ensure_routes(&net).await?;
+                for ip in touched {
+                    flush_device(ip).await;
+                }
                 if conf_changed {
                     log::info!("{}: DNS/DHCP settings changed, restarting dnsmasq", p.name);
                     s.restart_dnsmasq(adblock_conf.as_deref()).await?;
@@ -833,8 +1145,11 @@ impl Daemon {
         if let Some(other) = self.sessions.values().find(|s| s.profile.iface == p.iface) {
             bail!("hotspot '{}' is already using {}; one AP per radio", other.profile.name, p.iface);
         }
+        if p.bridged && !sys::is_bridge(&p.bridge) {
+            bail!("bridge '{}' does not exist; create it first (see the hotspot settings for how)", p.bridge);
+        }
         let mut missing = Vec::new();
-        for prog in ["iw", "ip", "nft", "hostapd", "dnsmasq"] {
+        for prog in ["iw", "ip", "nft", "hostapd", "dnsmasq"].into_iter().filter(|x| !(p.bridged && *x == "dnsmasq")) {
             if !sys::has_program(prog).await {
                 missing.push(prog);
             }
@@ -898,6 +1213,7 @@ impl Daemon {
         }
         let ap_iface = if p.dedicated { p.iface.clone() } else { format!("apctl{slot}") };
         let s = Session {
+            x: Tracking::default(),
             route: p.route,
             profile: p,
             slot,
@@ -909,7 +1225,7 @@ impl Daemon {
             hostapd_events: None,
             wps_state: None,
             dnsmasq: None,
-            rule_route: None,
+            rules: None,
             uplink: None,
             had_link: false,
             ever_linked: false,
@@ -966,6 +1282,7 @@ impl Daemon {
         s.stop_ap().await;
         s.stop_dnsmasq().await;
         del_rules(s.prio()).await;
+        del_rules(s.device_prio()).await;
         let _ = sys::run("ip", &["route", "flush", "table", &s.table().to_string()]).await;
         if !s.profile.dedicated && sys::iface_exists(&s.ap_iface) {
             if let Err(e) = sys::run("iw", &["dev", &s.ap_iface, "del"]).await {
@@ -1000,7 +1317,8 @@ impl Daemon {
             }
             s.route = mode;
             s.profile.route = mode;
-            s.ensure_routes().await?;
+            let net = self.net.clone();
+            s.ensure_routes(&net).await?;
         }
         self.apply_network().await;
         self.publish();
@@ -1018,6 +1336,7 @@ impl Daemon {
         self.stop_all().await;
         self.host.disable().await;
         self.metrics.lock().expect("metrics").save(&self.paths.state.join("metrics.json"));
+        self.usage.save(&self.paths.state.join("usage.json"));
         self.host_internet = true;
         self.apply_network().await;
     }
@@ -1052,15 +1371,34 @@ impl Daemon {
         }
         let names: Vec<String> = self.sessions.keys().cloned().collect();
         let mut idle_stop = Vec::new();
+        self.net.lan = self.lan_networks().await;
+        self.net.vpns = self.vpn_scan.scan(&is_our_table).await;
+        self.sync_uplink_table().await;
         for n in names {
             let Some(mut s) = self.sessions.remove(&n) else { continue };
             s.refresh_vpn_dns().await;
             self.reconcile(&mut s).await;
-            if let Err(e) = s.ensure_routes().await {
+            if let Err(e) = s.ensure_routes(&self.net).await {
                 log::warn!("{n}: routing: {e:#}");
             }
-            s.refresh_clients().await;
+            s.refresh_clients(&mut self.usage).await;
             s.drain_hostapd_events();
+            if s.route == RouteMode::Vpn && !s.profile.bridged && s.state == SessionState::Running {
+                let t = s.tunnel(&self.net.vpns);
+                let up = t.is_some_and(vpn::Tunnel::connected);
+                if s.x.vpn_up.is_some_and(|was| was != up) {
+                    let vpn = t.map_or(s.profile.vpn_iface.clone(), |t| format!("{} ({})", t.name, t.provider));
+                    if up {
+                        s.event(EventKind::VpnUp, None, "VPN is back", format!("{vpn} is up; devices are online again"));
+                    } else {
+                        s.event(EventKind::VpnDown, None, "VPN is down", format!("{vpn} is not connected; devices are offline until it returns"));
+                    }
+                }
+                s.x.vpn_up = Some(up);
+            }
+            for e in s.x.outbox.drain(..) {
+                let _ = self.event_tx.send(e);
+            }
             if s.state == SessionState::Running && s.dnsmasq.is_some() && s.zone_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
                 s.zone_check = Some(Instant::now());
                 if crate::host_dns::resolved_active().await {
@@ -1089,8 +1427,44 @@ impl Daemon {
         for (n, m) in idle_stop {
             log::info!("{n}: no clients for {m} min, turning off");
             self.stop(&n).await;
-            self.notes.insert(n, format!("turned off after {m} min without clients"));
+            let note = format!("turned off after {m} min without clients");
+            self.emit(EventKind::HotspotStopped, &n, "Hotspot turned off", note.clone());
+            self.notes.insert(n, note);
         }
+        let now = now_unix();
+        if self.last_usage_save.elapsed() >= USAGE_SAVE {
+            self.last_usage_save = Instant::now();
+            self.usage.prune(now);
+            self.usage.save(&self.paths.state.join("usage.json"));
+        }
+        let running = |s: &&Session| !s.profile.bridged && s.state == SessionState::Running;
+        let relay_targets = self
+            .sessions
+            .values()
+            .filter(running)
+            .filter(|s| (s.profile.host_broadcasts && s.profile.host_access) || s.profile.home_network)
+            .filter_map(|s| {
+                Some(crate::bcast_relay::Target {
+                    ifindex: sys::ifindex(&s.ap_iface)?,
+                    gateway: s.address.addr(),
+                    broadcast: s.address.broadcast(),
+                    own: s.profile.host_broadcasts && s.profile.host_access,
+                    lan: s.profile.home_network,
+                })
+            })
+            .collect();
+        let lan_side = self.net.lan.first().and_then(|(dev, net)| Some(crate::reflect::Side { ifindex: sys::ifindex(dev)?, addr: net.addr() }));
+        self.relay.set_targets(relay_targets, lan_side.map(|l| l.ifindex));
+        self.reflector.set(crate::reflect::Config {
+            lan: lan_side,
+            aps: self
+                .sessions
+                .values()
+                .filter(running)
+                .filter(|s| s.profile.home_network)
+                .filter_map(|s| Some(crate::reflect::Side { ifindex: sys::ifindex(&s.ap_iface)?, addr: s.address.addr() }))
+                .collect(),
+        });
         let host_sink = QuerySink { source: "host".into(), tx: self.query_tx.clone() };
         let compiled = self.adblock.compiled_if_present();
         let host_enabled = self.adblock.config.host;
@@ -1173,7 +1547,13 @@ impl Daemon {
                 return;
             }
         }
-        if let Err(e) = s.ensure_dnsmasq(self.adblock.compiled_if_present().as_deref()).await {
+        if s.profile.bridged {
+            if !sys::is_bridge(&s.profile.bridge) {
+                s.stop_ap().await;
+                s.set(SessionState::Waiting, Some(format!("bridge {} not found", s.profile.bridge)));
+                return;
+            }
+        } else if let Err(e) = s.ensure_dnsmasq(self.adblock.compiled_if_present().as_deref()).await {
             s.stop_ap().await;
             s.set(SessionState::Error, Some(format!("DHCP server: {e:#}")));
             return;
@@ -1344,7 +1724,9 @@ impl Daemon {
     }
 
     pub async fn apply_network(&mut self) {
-        let need_forward = self.sessions.values().any(|s| s.route != RouteMode::Local);
+        let need_forward = self.sessions.values().any(|s| {
+            !s.profile.bridged && (s.route != RouteMode::Local || s.profile.home_network || s.routed_devices().next().is_some())
+        });
         if need_forward && !self.forward_owned && sys::read_ip_forward() == "0" {
             match sys::write_ip_forward("1") {
                 Ok(()) => {
@@ -1360,42 +1742,70 @@ impl Daemon {
         }
 
         let mut warnings = Vec::new();
-        let wg = if self.host_internet {
-            sys::WgInfo::default()
-        } else {
-            match sys::wireguard_info().await {
-                Some(w) => w,
-                None => {
-                    warnings.push(
-                        "host internet is blocked but wireguard-tools (wg) is unavailable; VPN handshakes may be blocked too".into(),
-                    );
-                    sys::WgInfo { endpoints: Vec::new(), fwmarks: vec![0xca6c] }
-                }
-            }
-        };
+        let mut bypass = if self.host_internet { vpn::Bypass::default() } else { vpn::bypass(&self.net.vpns).await };
+        warnings.extend(bypass.warnings.iter().map(|w| format!("host internet is blocked: {w}")));
         let rs = nft::Ruleset {
             aps: self
                 .sessions
                 .values()
-                .map(|s| nft::ApRules {
-                    iface: s.ap_iface.clone(),
-                    subnet: s.address,
-                    route: s.route,
-                    vpn_iface: s.profile.vpn_iface.clone(),
-                    force_dns: s.profile.force_dns,
-                    mark: s.mark(),
+                .filter(|s| !s.profile.bridged)
+                .map(|s| {
+                    let now = now_unix();
+                    let ip_of = |mac: &str| {
+                        s.clients
+                            .iter()
+                            .find(|c| c.mac == mac)
+                            .and_then(|c| c.ip)
+                            .or_else(|| s.profile.reservation(mac).map(|r| r.ip))
+                    };
+                    nft::ApRules {
+                        iface: s.ap_iface.clone(),
+                        subnet: s.address,
+                        route: s.route,
+                        vpn_iface: s.profile.vpn_iface.clone(),
+                        force_dns: s.profile.force_dns,
+                        mark: s.mark(),
+                        host_access: s.profile.host_access,
+                        devices: s
+                            .profile
+                            .devices
+                            .iter()
+                            .map(|d| nft::DeviceRules {
+                                mac: d.mac.clone(),
+                                ip: ip_of(&d.mac),
+                                paused: d.paused(now),
+                                route: d.route,
+                                limit: d.limit,
+                                mark: d.route.filter(|_| !d.paused(now)).and_then(|r| s.device_mark(r)),
+                            })
+                            .collect(),
+                        limit: s.profile.limit,
+                        lan: if s.profile.home_network { self.net.lan.clone() } else { Vec::new() },
+                    }
                 })
                 .collect(),
+            bridges: {
+                let mut b: Vec<String> = self.sessions.values().filter(|s| s.profile.bridged).map(|s| s.profile.bridge.clone()).collect();
+                b.sort();
+                b.dedup();
+                b
+            },
             host_internet: self.host_internet,
             forward_owned: self.forward_owned,
-            wg_endpoints: wg.endpoints,
-            wg_fwmarks: wg.fwmarks,
+            vpn: bypass.clone(),
             host_redirect: self.host.redirect_rule(),
         };
-        let text = nft::render(&rs);
+        let mut text = nft::render(&rs);
         let mut changed = false;
         if self.last_ruleset.as_deref() != Some(&text) {
-            match sys::run_input("nft", &["-f", "-"], Some(&text)).await {
+            let mut res = sys::run_input("nft", &["-f", "-"], Some(&text)).await;
+            // A VPN service that just stopped takes its cgroup with it, failing the whole load.
+            if res.is_err() && !bypass.cgroups.is_empty() {
+                bypass.cgroups.clear();
+                text = nft::render(&nft::Ruleset { vpn: bypass, ..rs });
+                res = sys::run_input("nft", &["-f", "-"], Some(&text)).await;
+            }
+            match res {
                 Ok(_) => {
                     self.last_ruleset = Some(text);
                     self.nft_error = None;
@@ -1410,25 +1820,42 @@ impl Daemon {
         let mut ap_ifaces: Vec<String> = self.sessions.values().map(|s| s.ap_iface.clone()).collect();
         ap_ifaces.sort();
         let recheck = !ap_ifaces.is_empty() && self.fw_zone_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
-        if ap_ifaces != self.fw_zone_wanted || recheck {
-            self.fw_zone_added = sys::firewalld::sync(&self.fw_zone_added, &ap_ifaces).await;
-            self.fw_zone_wanted = ap_ifaces;
+        let ifaces_changed = ap_ifaces != self.fw_zone_wanted;
+        if ifaces_changed || recheck {
+            (self.fw_zone_added, self.fw_zone_errors) = sys::firewalld::sync(&self.fw_zone_added, &ap_ifaces).await;
+            self.fw_zone_wanted = ap_ifaces.clone();
             self.fw_zone_check = Some(Instant::now());
+        }
+        // Devices must reach this computer for DHCP, DNS and anything they talk to directly.
+        if !ap_ifaces.is_empty() {
+            if ifaces_changed || changed || self.input_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                self.input_check = Some(Instant::now());
+                let mut patched = sys::ipt::ensure_input(&ap_ifaces).await;
+                patched.extend(sys::nft_patch::ensure(sys::nft_patch::Hook::Input, &ap_ifaces).await);
+                self.input_patches = patched;
+            }
+        } else if self.input_check.take().is_some() {
+            sys::ipt::remove_input().await;
+            sys::nft_patch::remove(sys::nft_patch::Hook::Input).await;
+            self.input_patches.clear();
         }
         if need_forward {
             if changed || self.last_fw_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
                 self.last_fw_check = Some(Instant::now());
                 let ifaces: Vec<String> = self.sessions.values().map(|s| s.ap_iface.clone()).collect();
                 self.fw_patches = sys::ipt::ensure(&ifaces).await;
+                let nft_patched = sys::nft_patch::ensure(sys::nft_patch::Hook::Forward, &ifaces).await;
                 let patched = !self.fw_patches.is_empty();
                 self.foreign_drop = sys::foreign_forward_drop()
                     .await
                     .into_iter()
-                    .filter(|c| !c.starts_with("ip6 ") && !(patched && c == "ip filter/FORWARD"))
+                    .filter(|c| !c.starts_with("ip6 ") && !(patched && c == "ip filter/FORWARD") && !nft_patched.contains(c))
                     .collect();
+                self.fw_patches.extend(nft_patched);
             }
         } else if !self.fw_patches.is_empty() || self.last_fw_check.is_some() {
             sys::ipt::remove().await;
+            sys::nft_patch::remove(sys::nft_patch::Hook::Forward).await;
             self.fw_patches.clear();
             self.foreign_drop.clear();
             self.last_fw_check = None;
@@ -1436,6 +1863,7 @@ impl Daemon {
         if let Some(e) = &self.nft_error {
             warnings.push(e.clone());
         }
+        warnings.extend(self.fw_zone_errors.iter().cloned());
         if !self.foreign_drop.is_empty() {
             warnings.push(format!(
                 "another firewall drops forwarded traffic ({}); allow the hotspot interfaces there or AP clients get no internet",
@@ -1534,8 +1962,17 @@ impl Daemon {
         self.publish();
     }
 
-    fn session_status(s: &Session) -> SessionStatus {
+    fn session_status(s: &Session, usage: &Usage, vpns: &[vpn::Tunnel]) -> SessionStatus {
+        let (down_today, up_today) = usage.total_since(&s.profile.name, local_midnight(now_unix()));
+        let tunnel = s.tunnel(vpns);
         SessionStatus {
+            bridged: s.profile.bridged,
+            home_network: s.profile.home_network,
+            limit: s.profile.limit,
+            mac_allow_only: s.profile.mac_allow_only,
+            blocked_macs: s.profile.blocked_macs.clone(),
+            down_today,
+            up_today,
             profile: s.profile.name.clone(),
             ssid: s.profile.ssid.clone(),
             ap_iface: s.ap_iface.clone(),
@@ -1544,7 +1981,9 @@ impl Daemon {
             freq: s.ap_freq(),
             route: s.route,
             vpn_iface: s.profile.vpn_iface.clone(),
-            vpn_up: sys::iface_exists(&s.profile.vpn_iface),
+            vpn_up: tunnel.is_some_and(vpn::Tunnel::connected),
+            vpn_provider: tunnel.map(|t| t.provider.to_string()),
+            vpn_note: tunnel.and_then(vpn::Tunnel::note).filter(|_| s.route == RouteMode::Vpn),
             address: s.address,
             uplink: s.uplink.clone(),
             clients: s.clients.clone(),
@@ -1561,7 +2000,7 @@ impl Daemon {
     }
 
     fn build_status(&self, extra: Option<&Session>) -> Status {
-        let mut sessions: Vec<SessionStatus> = self.sessions.values().chain(extra).map(Self::session_status).collect();
+        let mut sessions: Vec<SessionStatus> = self.sessions.values().chain(extra).map(|s| Self::session_status(s, &self.usage, &self.net.vpns)).collect();
         sessions.sort_by(|a, b| a.profile.cmp(&b.profile));
         let active = |n: &str| self.sessions.contains_key(n) || extra.is_some_and(|s| s.profile.name == n);
         Status {
@@ -1581,6 +2020,95 @@ impl Daemon {
             adblock: self.adblock.summary(),
             host_dns: self.host.status(),
         }
+    }
+
+    pub fn emit(&self, kind: EventKind, profile: &str, title: &str, body: String) {
+        let _ = self.event_tx.send(Event { kind, profile: Some(profile.into()), mac: None, title: format!("{title} · {profile}"), body });
+    }
+
+    pub fn emit_global(&self, kind: EventKind, title: &str, body: String) {
+        let _ = self.event_tx.send(Event { kind, profile: None, mac: None, title: title.into(), body });
+    }
+
+    /// The network this computer is on: subnets of the default-route interface, or of the
+    /// Wi-Fi uplink when the default route is a tunnel.
+    /// Keeps UPLINK_TABLE equal to the main table minus routes through VPNs, so "uplink"
+    /// bypasses VPNs that put their routes in main (OpenVPN, OpenConnect, PPP).
+    async fn sync_uplink_table(&mut self) {
+        let wanted = self.sessions.values().any(|s| !s.profile.bridged);
+        let table = UPLINK_TABLE.to_string();
+        if !wanted {
+            if self.uplink_routes.take().is_some() {
+                let _ = sys::run("ip", &["route", "flush", "table", &table]).await;
+            }
+            return;
+        }
+        let want = uplink_routes(&self.net.vpns).await;
+        sys::sync_table(&table, &want).await;
+        self.uplink_routes = Some(want);
+    }
+
+    async fn lan_networks(&self) -> Vec<(String, Ipv4Net)> {
+        if !self.sessions.values().any(|s| s.profile.home_network && !s.profile.bridged) {
+            return Vec::new();
+        }
+        let ours: Vec<&str> = self.sessions.values().map(|s| s.ap_iface.as_str()).collect();
+        let mut candidates: Vec<String> = sys::default_iface().await.into_iter().collect();
+        candidates.extend(self.sessions.values().filter_map(|s| s.uplink.as_ref().map(|l| l.iface.clone())));
+        for dev in candidates {
+            if sys::is_tunnel(&dev) || vpn::is_vpn_iface(&dev) || ours.contains(&dev.as_str()) {
+                continue;
+            }
+            let nets = sys::iface_subnets(&dev).await;
+            if !nets.is_empty() {
+                return nets.into_iter().map(|n| (dev.clone(), n)).collect();
+            }
+        }
+        Vec::new()
+    }
+
+    async fn edit_profile(&mut self, name: &str, f: impl FnOnce(&mut Profile)) -> Result<()> {
+        let mut p = self.profiles.get(name).cloned().ok_or_else(|| anyhow!("no profile named '{name}'"))?;
+        f(&mut p);
+        self.save_profile(p).await.map(|_| ())
+    }
+
+    /// Sets or clears a device's pause, route and speed limit.
+    pub async fn set_device(&mut self, name: &str, mut rule: DeviceRule) -> Result<()> {
+        rule.mac = apctl_common::normalize_mac(&rule.mac).ok_or_else(|| anyhow!("invalid MAC address '{}'", rule.mac))?;
+        if self.profiles.get(name).is_some_and(|p| p.bridged) && !rule.is_empty(now_unix()) {
+            bail!("pausing, routing and limiting single devices is not available in bridged mode; use your router's settings");
+        }
+        self.edit_profile(name, |p| p.set_device(rule)).await
+    }
+
+    /// Puts a MAC on the blocked or allowed list, or takes it off both.
+    pub async fn set_mac_access(&mut self, name: &str, mac: &str, list: &str) -> Result<()> {
+        let mac = apctl_common::normalize_mac(mac).ok_or_else(|| anyhow!("invalid MAC address '{mac}'"))?;
+        if !matches!(list, "blocked" | "allowed" | "none") {
+            bail!("list must be blocked, allowed or none");
+        }
+        self.edit_profile(name, |p| {
+            p.blocked_macs.retain(|m| *m != mac);
+            p.allowed_macs.retain(|m| *m != mac);
+            match list {
+                "blocked" => p.blocked_macs.push(mac),
+                "allowed" => p.allowed_macs.push(mac),
+                _ => {}
+            }
+        })
+        .await
+    }
+
+    pub fn usage_report(&self, range: &str) -> apctl_common::UsageReport {
+        let names: Vec<String> = self.profiles.keys().cloned().collect();
+        self.usage.report(range, now_unix(), &names)
+    }
+
+    pub fn reset_usage(&mut self) {
+        self.usage.reset();
+        self.usage.save(&self.paths.state.join("usage.json"));
+        self.publish();
     }
 
     pub fn publish(&self) {
@@ -1604,6 +2132,14 @@ impl Daemon {
 
 /// Drops conntrack entries of flows created under a previous route so they reconnect
 /// with fresh NAT. Without conntrack-tools, the firewall resets old TCP flows instead.
+/// Drops a device's tracked flows so a changed pause or route applies to them at once.
+async fn flush_device(ip: std::net::Ipv4Addr) {
+    if sys::has_program("conntrack").await {
+        let _ = sys::run("conntrack", &["-D", "-s", &ip.to_string()]).await;
+        let _ = sys::run("conntrack", &["-D", "-d", &ip.to_string()]).await;
+    }
+}
+
 async fn flush_flows(mark: u32) {
     if sys::has_program("conntrack").await {
         let _ = sys::run("conntrack", &["-D", "-m", &format!("{mark:#x}")]).await;
@@ -1629,6 +2165,8 @@ fn only_service_changes(old: &Profile, new: &Profile) -> bool {
         p.domain.clear();
         p.force_dns = false;
         p.vpn_dns = false;
+        p.host_broadcasts = false;
+        p.host_access = true;
         p.adblock = false;
         p.auto_off_minutes = None;
         p.reservations.clear();
@@ -1636,6 +2174,11 @@ fn only_service_changes(old: &Profile, new: &Profile) -> bool {
         p.dns.clear();
         p.route = RouteMode::Local;
         p.vpn_iface.clear();
+        p.allowed_macs.clear();
+        p.blocked_macs.clear();
+        p.devices.clear();
+        p.limit = Default::default();
+        p.home_network = false;
         p
     };
     strip(old) == strip(new)
@@ -1657,3 +2200,4 @@ mod tests {
         assert!(!only_service_changes(&a, &b));
     }
 }
+

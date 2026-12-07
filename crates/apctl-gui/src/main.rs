@@ -1,9 +1,12 @@
 mod adblock_ui;
+mod devices;
 mod editor;
 mod io_ui;
 mod metrics_ui;
 mod qr_ui;
+mod settings;
 mod tray;
+mod usage_ui;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -12,8 +15,8 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use apctl_common::{
-    error_text, freq_band, freq_to_channel, parse, Band, DaemonProxy, ProfileSummary, RouteMode, SecurityStrength, SessionState,
-    SessionStatus, Sharing, Status,
+    error_text, freq_band, freq_to_channel, parse, Band, Client, DaemonProxy, DeviceRule, Event, ProfileSummary, RouteMode,
+    SecurityStrength, SessionState, SessionStatus, Sharing, Status,
 };
 use futures_util::StreamExt;
 use gtk::glib;
@@ -115,6 +118,8 @@ fn install_css() {
 pub enum TrayUpdate {
     Status(Option<Status>),
     WindowVisible(bool),
+    Notifications(bool),
+    Autostart(bool),
 }
 
 pub enum Cmd {
@@ -133,6 +138,13 @@ pub enum Cmd {
     HideWindow,
     OpenStats,
     OpenAdblock,
+    OpenUsage,
+    OpenPreferences,
+    SetNotifications(bool),
+    SetAutostart(bool),
+    SetDevice(String, DeviceRule),
+    /// Profile, MAC, and "blocked", "allowed" or "none".
+    SetMacAccess(String, String, String),
     /// The panel's StatusNotifier watcher appeared (true) or went away (false).
     TrayHost(bool),
     Quit,
@@ -151,10 +163,13 @@ struct ProfileRow {
     settings: adw::ActionRow,
     client_rows: RefCell<Vec<adw::ActionRow>>,
     clients_key: RefCell<Vec<String>>,
+    /// Profile and device settings the client rows' menus were built for.
+    clients_ctx: RefCell<String>,
 }
 
 pub struct Ui {
-    app: adw::Application,
+    pub app: adw::Application,
+    pub settings: RefCell<settings::GuiSettings>,
     pub window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
     stack: gtk::Stack,
@@ -182,6 +197,27 @@ fn fmt_freq(freq: u32) -> String {
         None => "6 GHz",
     };
     format!("channel {} ({band})", freq_to_channel(freq).unwrap_or(0))
+}
+
+fn client_subtitle(c: &Client) -> String {
+    let mut sub = vec![c.ip.map(|i| i.to_string()).unwrap_or_else(|| "no address".into()), c.mac.clone()];
+    if let Some(secs) = c.connected_secs {
+        sub.push(format!("connected {}", fmt_duration(secs)));
+    }
+    sub.push(format!("↓{} ↑{}", usage_ui::fmt_bytes(c.down_bytes), usage_ui::fmt_bytes(c.up_bytes)));
+    if let Some(r) = &c.rule {
+        sub.extend(devices::rule_notes(r));
+    }
+    match c.name_source.as_deref() {
+        Some("mdns") => sub.push("name via mDNS".into()),
+        Some("dhcp") => sub.push("name via DHCP".into()),
+        Some(_) => {}
+        None => sub.push("device sent no name".into()),
+    }
+    if apctl_common::is_random_mac(&c.mac) {
+        sub.push("randomized MAC".into());
+    }
+    sub.join(" · ")
 }
 
 fn fmt_duration(secs: u64) -> String {
@@ -260,6 +296,8 @@ impl Ui {
         let menu = gtk::gio::Menu::new();
         menu.append(Some("Ad blocking…"), Some("app.adblock"));
         menu.append(Some("Statistics…"), Some("app.stats"));
+        menu.append(Some("Data usage…"), Some("app.usage"));
+        menu.append(Some("Preferences…"), Some("app.preferences"));
         menu.append(Some("Import profiles…"), Some("app.import"));
         menu.append(Some("Export profiles…"), Some("app.export"));
         menu.append(Some("Turn all off"), Some("app.stop-all"));
@@ -307,6 +345,7 @@ impl Ui {
 
         let ui = Rc::new(Ui {
             app: app.clone(),
+            settings: RefCell::new(settings::GuiSettings::load()),
             window,
             toasts,
             stack,
@@ -373,6 +412,18 @@ impl Ui {
                 }
             }
         });
+        let (u, sp) = (self.clone(), p.clone());
+        glib::spawn_future_local(async move {
+            if let Ok(mut events) = sp.receive_hotspot_event().await {
+                while let Some(sig) = events.next().await {
+                    let Ok(args) = sig.args() else { continue };
+                    let Ok(e) = parse::<Event>(args.event_json()) else { continue };
+                    if u.settings.borrow().wants(e.kind) {
+                        settings::notify(&u.app, &e);
+                    }
+                }
+            }
+        });
         Ok(p)
     }
 
@@ -411,8 +462,32 @@ impl Ui {
             Cmd::WpsPushButton(n) => p.wps_push_button(n).await,
             Cmd::WpsPin(n, pin) => p.wps_pin(n, pin).await,
             Cmd::WpsCancel(n) => p.wps_cancel(n).await,
+            Cmd::SetDevice(n, r) => match serde_json::to_string(r) {
+                Ok(j) => p.set_device(n, &j).await,
+                Err(e) => Err(zbus::Error::Failure(e.to_string())),
+            },
+            Cmd::SetMacAccess(n, mac, list) => {
+                let r = p.set_mac_access(n, mac, list).await;
+                if r.is_ok() {
+                    self.toast(&match list.as_str() {
+                        "blocked" => format!("{mac} is blocked from this hotspot"),
+                        "allowed" => format!("{mac} may join this hotspot"),
+                        _ => format!("{mac} is no longer blocked"),
+                    });
+                }
+                r
+            }
             Cmd::ShowQr(_) => Ok(()),
-            Cmd::ShowWindow | Cmd::HideWindow | Cmd::OpenStats | Cmd::OpenAdblock | Cmd::TrayHost(_) | Cmd::Quit => Ok(()),
+            Cmd::ShowWindow
+            | Cmd::HideWindow
+            | Cmd::OpenStats
+            | Cmd::OpenAdblock
+            | Cmd::OpenUsage
+            | Cmd::OpenPreferences
+            | Cmd::SetNotifications(_)
+            | Cmd::SetAutostart(_)
+            | Cmd::TrayHost(_)
+            | Cmd::Quit => Ok(()),
         };
         if let Err(e) = r {
             self.toast(&error_text(&e));
@@ -573,6 +648,7 @@ impl Ui {
             settings,
             client_rows: RefCell::new(Vec::new()),
             clients_key: RefCell::new(Vec::new()),
+            clients_ctx: RefCell::new(String::new()),
         }
     }
 
@@ -591,16 +667,29 @@ impl Ui {
         row.route.set_selected(RouteMode::ALL.iter().position(|m| *m == route).unwrap_or(0) as u32);
         let vpn_note = match s {
             Some(s) if s.route == RouteMode::Vpn => {
-                match (&s.vpn_dns, s.vpn_up) {
-                    (Some(d), true) => format!("{} is up · DNS {d}", s.vpn_iface),
-                    (None, true) => format!("{} is up", s.vpn_iface),
-                    (_, false) => format!("{} is down, clients are offline", s.vpn_iface),
+                let name = match &s.vpn_provider {
+                    Some(p) => format!("{} ({p})", s.vpn_iface),
+                    None => s.vpn_iface.clone(),
+                };
+                let mut t = match (&s.vpn_dns, s.vpn_up) {
+                    (Some(d), true) => format!("{name} is up · DNS {d}"),
+                    (None, true) => format!("{name} is up"),
+                    (_, false) => format!("{name} is not connected, clients are offline"),
+                };
+                if let Some(n) = s.vpn_note.as_ref().filter(|_| s.vpn_up) {
+                    t.push_str(&format!("\n{n}"));
                 }
+                t
             }
             _ => String::new(),
         };
+        let bridged = s.is_some_and(|s| s.bridged);
+        let vpn_note = if bridged { "Handled by the bridged network's router".to_string() } else { vpn_note };
         row.route.set_subtitle(&glib::markup_escape_text(&vpn_note));
+        row.route.set_sensitive(!bridged);
         row.adblock.set_active(p.adblock);
+        row.adblock.set_sensitive(!bridged);
+        row.adblock.set_subtitle(if bridged { "Not available in bridged mode" } else { "" });
 
         let uplink = match s {
             None => format!("{} (hotspot off)", p.iface),
@@ -612,8 +701,12 @@ impl Ui {
         row.uplink.set_subtitle(&glib::markup_escape_text(&uplink));
         row.uplink.set_visible(s.is_some());
         let network = s.map_or(String::new(), |s| {
+            let today = format!(" · today ↓{} ↑{}", usage_ui::fmt_bytes(s.down_today), usage_ui::fmt_bytes(s.up_today));
+            if s.bridged {
+                return format!("bridged on {}{}{today}", s.ap_iface, s.freq.map(|f| format!(" · {}", fmt_freq(f))).unwrap_or_default());
+            }
             format!(
-                "{} on {} · names under .{}{}",
+                "{} on {} · names under .{}{}{today}",
                 s.address,
                 s.ap_iface,
                 s.domain,
@@ -635,9 +728,13 @@ impl Ui {
         let clients = s.map(|s| s.clients.clone()).unwrap_or_default();
         let key: Vec<String> = clients
             .iter()
-            .map(|c| format!("{}|{:?}|{:?}|{:?}|{}", c.mac, c.ip, c.hostname, c.connected_secs.map(|x| x / 60), c.reserved))
+            .map(|c| format!("{}|{:?}|{:?}|{}|{:?}|{}", c.mac, c.ip, c.hostname, c.reserved, c.rule, c.new_device))
             .collect();
-        if *row.clients_key.borrow() == key {
+        let ctx = s.map_or(String::new(), |s| format!("{}|{}", s.route, s.bridged));
+        if *row.clients_key.borrow() == key && *row.clients_ctx.borrow() == ctx {
+            for (r, c) in row.client_rows.borrow().iter().zip(&clients) {
+                r.set_subtitle(&glib::markup_escape_text(&client_subtitle(c)));
+            }
             return;
         }
         for r in row.client_rows.borrow_mut().drain(..) {
@@ -646,27 +743,23 @@ impl Ui {
         row.expander.remove(&row.settings);
         for c in &clients {
             let domain = s.map(|s| s.domain.clone()).unwrap_or_default();
-            let title = c.hostname.as_ref().map(|h| format!("{h}.{domain}")).unwrap_or_else(|| c.mac.clone());
-            let mut sub = vec![c.ip.map(|i| i.to_string()).unwrap_or_else(|| "no lease".into()), c.mac.clone()];
-            if let Some(secs) = c.connected_secs {
-                sub.push(format!("connected {}", fmt_duration(secs)));
-            }
-            match c.name_source.as_deref() {
-                Some("mdns") => sub.push("name via mDNS".into()),
-                Some("dhcp") => sub.push("name via DHCP".into()),
-                Some(_) => {}
-                None => sub.push("device sent no name".into()),
-            }
-            if apctl_common::is_random_mac(&c.mac) {
-                sub.push("randomized MAC".into());
-            }
+            let bridged = s.is_some_and(|s| s.bridged);
+            let title = match &c.hostname {
+                Some(h) if !bridged => format!("{h}.{domain}"),
+                Some(h) => h.clone(),
+                None => c.mac.clone(),
+            };
             let r = adw::ActionRow::builder()
                 .title(glib::markup_escape_text(&title))
-                .subtitle(glib::markup_escape_text(&sub.join(" · ")))
+                .subtitle(glib::markup_escape_text(&client_subtitle(c)))
                 .title_selectable(true)
                 .subtitle_selectable(true)
                 .build();
-            r.add_prefix(&gtk::Image::from_icon_name("computer-symbolic"));
+            let paused = c.rule.as_ref().is_some_and(|x| x.paused(apctl_common::now_unix()));
+            r.add_prefix(&gtk::Image::from_icon_name(if paused { "media-playback-pause-symbolic" } else { "computer-symbolic" }));
+            if c.new_device {
+                r.add_suffix(&gtk::Label::builder().label("new").css_classes(["accent", "caption-heading"]).build());
+            }
             if c.reserved {
                 r.add_suffix(&gtk::Label::builder().label("reserved").css_classes(["dim-label", "caption"]).build());
             }
@@ -703,15 +796,19 @@ impl Ui {
                     .build();
                 let (u, name, client) = (self.clone(), p.name.clone(), c.clone());
                 reserve.connect_clicked(move |_| editor::reserve_client(&u, &name, &client));
+                reserve.set_visible(!bridged);
                 r.add_suffix(&reserve);
             } else {
                 r.add_suffix(&copy_mac);
             }
+            let route = s.map_or(p.route, |s| s.route);
+            r.add_suffix(&devices::menu_button(self, &p.name, c, route, bridged));
             row.expander.add_row(&r);
             row.client_rows.borrow_mut().push(r);
         }
         row.expander.add_row(&row.settings);
         *row.clients_key.borrow_mut() = key;
+        *row.clients_ctx.borrow_mut() = ctx;
     }
 
     fn confirm_delete(self: &Rc<Self>, name: &str, ssid: &str) {
@@ -739,9 +836,11 @@ impl Ui {
         dialog.present();
     }
 
-    fn update_tray(&self) {
+    pub fn update_tray(&self) {
         if let Some(tx) = self.tray.borrow().as_ref() {
             let _ = tx.send(TrayUpdate::Status(self.status.borrow().clone()));
+            let _ = tx.send(TrayUpdate::Notifications(self.settings.borrow().notifications));
+            let _ = tx.send(TrayUpdate::Autostart(settings::autostart::enabled()));
         }
     }
 
@@ -810,7 +909,7 @@ fn detach_from_terminal() {
 
 fn spawn_tray(tx: async_channel::Sender<Cmd>) -> Option<std::sync::mpsc::Sender<TrayUpdate>> {
     use ksni::blocking::TrayMethods;
-    let tray = tray::Tray { status: None, window_visible: true, tx };
+    let tray = tray::Tray { status: None, window_visible: true, notifications: true, autostart: settings::autostart::enabled(), tx };
     let handle = match tray.assume_sni_available(true).spawn() {
         Ok(h) => h,
         Err(e) => {
@@ -824,6 +923,8 @@ fn spawn_tray(tx: async_channel::Sender<Cmd>) -> Option<std::sync::mpsc::Sender<
             handle.update(move |t| match u {
                 TrayUpdate::Status(s) => t.status = s,
                 TrayUpdate::WindowVisible(v) => t.window_visible = v,
+                TrayUpdate::Notifications(v) => t.notifications = v,
+                TrayUpdate::Autostart(v) => t.autostart = v,
             });
         }
     });
@@ -909,6 +1010,31 @@ fn main() -> glib::ExitCode {
         let u = ui.clone();
         adblock.connect_activate(move |_, _| adblock_ui::open(&u));
         app.add_action(&adblock);
+        let usage = gtk::gio::SimpleAction::new("usage", None);
+        let u = ui.clone();
+        usage.connect_activate(move |_, _| usage_ui::open(&u));
+        app.add_action(&usage);
+        let preferences = gtk::gio::SimpleAction::new("preferences", None);
+        let u = ui.clone();
+        preferences.connect_activate(move |_, _| settings::open(&u));
+        app.add_action(&preferences);
+        app.set_accels_for_action("app.preferences", &["<Control>comma"]);
+        let show = gtk::gio::SimpleAction::new("show-window", None);
+        let u = ui.clone();
+        show.connect_activate(move |_, _| u.show());
+        app.add_action(&show);
+        // Buttons on device notifications carry "profile<TAB>mac".
+        for (name, list) in [("block-device", "blocked"), ("allow-device", "allowed")] {
+            let action = gtk::gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
+            let u = ui.clone();
+            action.connect_activate(move |_, v| {
+                let Some(arg) = v.and_then(|v| v.get::<String>()) else { return };
+                if let Some((profile, mac)) = arg.split_once('\t') {
+                    u.send(Cmd::SetMacAccess(profile.into(), mac.into(), list.into()));
+                }
+            });
+            app.add_action(&action);
+        }
 
         let u = ui.clone();
         glib::spawn_future_local(async move {
@@ -933,6 +1059,33 @@ fn main() -> glib::ExitCode {
                     Cmd::OpenAdblock => {
                         u.show();
                         adblock_ui::open(&u);
+                    }
+                    Cmd::OpenUsage => {
+                        u.show();
+                        usage_ui::open(&u);
+                    }
+                    Cmd::OpenPreferences => {
+                        u.show();
+                        settings::open(&u);
+                    }
+                    Cmd::SetNotifications(on) => {
+                        let mut st = u.settings.borrow().clone();
+                        st.notifications = on;
+                        if let Err(e) = st.save() {
+                            u.toast(&e);
+                        }
+                        *u.settings.borrow_mut() = st;
+                        u.update_tray();
+                    }
+                    Cmd::SetAutostart(on) => {
+                        if on != settings::autostart::enabled() {
+                            match settings::autostart::set(on) {
+                                Ok(()) if on => u.toast("The tray icon will start when you log in"),
+                                Ok(()) => u.toast("The tray icon will no longer start at login"),
+                                Err(e) => u.toast(&format!("Changing start at login: {e}")),
+                            }
+                        }
+                        u.update_tray();
                     }
                     Cmd::Quit => u.app.quit(),
                     other => {

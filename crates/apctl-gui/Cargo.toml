@@ -13,5 +13,6 @@ ipnet.workspace = true
 ksni = { version = "0.3.8", default-features = false, features = ["blocking", "async-io"] }
 libc = "0.2"
 qrcode = { version = "0.14", default-features = false }
+serde.workspace = true
 serde_json.workspace = true
 zbus = "5"

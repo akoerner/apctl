@@ -19,7 +19,9 @@ DBUS_CONF=/usr/share/dbus-1/system.d/org.apctl.Daemon.conf
 DBUS_SVC=/usr/share/dbus-1/system-services/org.apctl.Daemon.service
 POLKIT_ACTION=/usr/share/polkit-1/actions/org.apctl.policy
 POLKIT_RULE=/etc/polkit-1/rules.d/50-apctl.rules
-DESKTOP=$PREFIX/share/applications/apctl-gui.desktop
+DESKTOP=$PREFIX/share/applications/org.apctl.Gui.desktop
+# Named after the app ID so desktops match windows and notifications to it.
+OLD_DESKTOP=$PREFIX/share/applications/apctl-gui.desktop
 AUTOSTART=/etc/xdg/autostart/apctl-gui.desktop
 
 uninstall=0 purge=0 group_rule=0 autostart=0
@@ -43,7 +45,7 @@ reload_dbus() {
 if [ $uninstall -eq 1 ]; then
     systemctl disable --now apctld.service 2>/dev/null || true
     rm -f "$BINDIR/apctld" "$BINDIR/apctl" "$BINDIR/apctl-gui" "$UNIT" "$DBUS_CONF" "$DBUS_SVC" \
-        "$POLKIT_ACTION" "$POLKIT_RULE" "$DESKTOP" "$AUTOSTART"
+        "$POLKIT_ACTION" "$POLKIT_RULE" "$DESKTOP" "$OLD_DESKTOP" "$AUTOSTART"
     systemctl daemon-reload
     reload_dbus
     if [ $purge -eq 1 ]; then
@@ -81,7 +83,8 @@ chmod 644 "$UNIT"
 install -Dm644 "$DATA/org.apctl.Daemon.conf" "$DBUS_CONF"
 install -Dm644 "$DATA/org.apctl.Daemon.service" "$DBUS_SVC"
 install -Dm644 "$DATA/org.apctl.policy" "$POLKIT_ACTION"
-install -Dm644 "$DATA/apctl-gui.desktop" "$DESKTOP"
+install -Dm644 "$DATA/org.apctl.Gui.desktop" "$DESKTOP"
+rm -f "$OLD_DESKTOP"
 install -dm700 /etc/apctl/profiles
 
 if [ $group_rule -eq 1 ]; then

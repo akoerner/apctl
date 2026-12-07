@@ -13,6 +13,16 @@ use ipnet::Ipv4Net;
 
 use crate::Ui;
 
+fn vpn_carries(v: &apctl_common::VpnIface) -> String {
+    if !v.up {
+        "not connected".into()
+    } else if v.full_tunnel {
+        "carries all traffic".into()
+    } else {
+        format!("only carries {}", v.networks.first().map(String::as_str).unwrap_or("some networks"))
+    }
+}
+
 fn combo<T: Copy + PartialEq>(title: &str, items: &[T], label: fn(&T) -> &'static str, cur: T) -> adw::ComboRow {
     let labels: Vec<&str> = items.iter().map(label).collect();
     let row = adw::ComboRow::builder().title(title).model(&gtk::StringList::new(&labels)).build();
@@ -177,7 +187,9 @@ pub fn open_new(ui: &Rc<Ui>) {
         if let Some(w) = ifs.wifi.iter().find(|w| w.sharing().0 == Sharing::Yes).or(ifs.wifi.iter().find(|w| w.concurrent_ap)).or(ifs.wifi.first()) {
             p.iface = w.name.clone();
         }
-        if let Some(v) = ifs.vpn.first() {
+        if let Some(v) = ifs.vpns.iter().find(|v| v.up && v.full_tunnel).or(ifs.vpns.iter().find(|v| v.up)) {
+            p.vpn_iface = v.name.clone();
+        } else if let Some(v) = ifs.vpn.first() {
             p.vpn_iface = v.clone();
         }
         show(&ui, p, true, ifs);
@@ -272,7 +284,17 @@ fn show(ui: &Rc<Ui>, base: Profile, is_new: bool, ifs: Interfaces) {
         let pop_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let pop = gtk::Popover::builder().child(&pop_box).build();
         for name in &ifs.vpn {
-            let b = gtk::Button::with_label(name);
+            let label = gtk::Label::builder().xalign(0.0).build();
+            match ifs.vpns.iter().find(|v| &v.name == name) {
+                Some(v) => label.set_markup(&format!(
+                    "<b>{}</b>  <span weight=\"normal\">{}  <span alpha=\"60%\">{}</span></span>",
+                    glib::markup_escape_text(&v.name),
+                    glib::markup_escape_text(&v.provider),
+                    vpn_carries(v)
+                )),
+                None => label.set_text(name),
+            }
+            let b = gtk::Button::builder().child(&label).build();
             b.add_css_class("flat");
             let (v, n, p) = (vpn.clone(), name.clone(), pop.clone());
             b.connect_clicked(move |_| {
@@ -297,12 +319,39 @@ fn show(ui: &Rc<Ui>, base: Profile, is_new: bool, ifs: Interfaces) {
     max.set_title("Maximum clients");
     max.set_subtitle("0 = unlimited");
     max.set_value(base.max_clients.unwrap_or(0) as f64);
-    for w in [route.upcast_ref::<gtk::Widget>(), vpn.upcast_ref(), dns.upcast_ref(), address.upcast_ref(), isolate.upcast_ref(), max.upcast_ref()] {
+    let vpn_info = adw::ActionRow::builder().subtitle_lines(4).build();
+    vpn_info.add_css_class("property");
+    let vpn_warn = gtk::Image::from_icon_name("network-vpn-symbolic");
+    vpn_info.add_prefix(&vpn_warn);
+    for w in [route.upcast_ref::<gtk::Widget>(), vpn.upcast_ref(), vpn_info.upcast_ref(), dns.upcast_ref(), address.upcast_ref(), isolate.upcast_ref(), max.upcast_ref()] {
         routing.add(w);
     }
-    vpn.set_visible(base.route == RouteMode::Vpn);
-    let v = vpn.clone();
-    route.connect_selected_notify(move |c| v.set_visible(RouteMode::ALL.get(c.selected() as usize) == Some(&RouteMode::Vpn)));
+    let sync_vpn = {
+        let (vpn, info, warn, route, vpns) = (vpn.clone(), vpn_info.clone(), vpn_warn.clone(), route.clone(), ifs.vpns.clone());
+        move || {
+            let on = RouteMode::ALL.get(route.selected() as usize) == Some(&RouteMode::Vpn);
+            vpn.set_visible(on);
+            let found = vpns.iter().find(|v| v.name == vpn.text().as_str());
+            info.set_visible(on && found.is_some());
+            if let Some(v) = found {
+                info.set_title(&glib::markup_escape_text(&format!("{}, {}", v.provider, vpn_carries(v))));
+                info.set_subtitle(&glib::markup_escape_text(v.note.as_deref().unwrap_or("")));
+                let bad = !v.up || v.note.is_some();
+                warn.set_icon_name(Some(if bad { "dialog-warning-symbolic" } else { "network-vpn-symbolic" }));
+                if bad {
+                    warn.add_css_class("warning");
+                } else {
+                    warn.remove_css_class("warning");
+                }
+            }
+        }
+    };
+    sync_vpn();
+    route.connect_selected_notify({
+        let f = sync_vpn.clone();
+        move |_| f()
+    });
+    vpn.connect_changed(move |_| sync_vpn());
 
     let radio = adw::PreferencesGroup::builder().title("Radio").build();
     let mut iface_names: Vec<String> = ifs.wifi.iter().map(|w| w.name.clone()).collect();
@@ -374,6 +423,22 @@ fn show(ui: &Rc<Ui>, base: Profile, is_new: bool, ifs: Interfaces) {
         .subtitle("While routing via the VPN, resolve names like this computer does, including VPN-only hosts")
         .active(base.vpn_dns)
         .build();
+    let host_access = adw::SwitchRow::builder()
+        .title("Devices can reach this computer")
+        .subtitle("Off: only DHCP, DNS and ping, as on a guest network")
+        .active(base.host_access)
+        .build();
+    let host_broadcasts = adw::SwitchRow::builder()
+        .title("Include this computer in LAN discovery")
+        .subtitle("Repeat this computer's broadcasts on the hotspot, so apps and games on devices find it")
+        .active(base.host_broadcasts)
+        .build();
+    host_access.bind_property("active", &host_broadcasts, "sensitive").sync_create().build();
+    let home_network = adw::SwitchRow::builder()
+        .title("Share the home network")
+        .subtitle("Devices find and use printers, TVs and consoles on the network this computer is connected to, also via the VPN")
+        .active(base.home_network)
+        .build();
     let adblock = adw::SwitchRow::builder().title("Block ads and trackers").subtitle("Lists are managed under Ad blocking… in the menu").active(base.adblock).build();
     let mut auto_off_vals: Vec<u32> = AUTO_OFF.to_vec();
     let cur_off = base.auto_off_minutes.unwrap_or(0);
@@ -384,9 +449,97 @@ fn show(ui: &Rc<Ui>, base: Profile, is_new: bool, ifs: Interfaces) {
     let auto_off_refs: Vec<&str> = auto_off_labels.iter().map(String::as_str).collect();
     let auto_off = adw::ComboRow::builder().title("Turn off automatically").model(&gtk::StringList::new(&auto_off_refs)).build();
     auto_off.set_selected(auto_off_vals.iter().position(|m| *m == cur_off).unwrap_or(0) as u32);
-    for w in [domain.upcast_ref::<gtk::Widget>(), force_dns.upcast_ref(), vpn_dns.upcast_ref(), adblock.upcast_ref(), auto_off.upcast_ref()] {
+    for w in [
+        domain.upcast_ref::<gtk::Widget>(),
+        force_dns.upcast_ref(),
+        vpn_dns.upcast_ref(),
+        host_access.upcast_ref(),
+        host_broadcasts.upcast_ref(),
+        home_network.upcast_ref(),
+        adblock.upcast_ref(),
+        auto_off.upcast_ref(),
+    ] {
         local.add(w);
     }
+
+    let limit_group = adw::PreferencesGroup::builder()
+        .title("Speed limit")
+        .description("Caps the hotspot's internet traffic. Single devices can be limited from their menu in the main window. 0 = no limit.")
+        .build();
+    let mbit_row = |title: &str, kbit: Option<u32>| {
+        let r = adw::SpinRow::with_range(0.0, 10_000.0, 0.5);
+        r.set_title(title);
+        r.set_digits(1);
+        r.set_value(kbit.map_or(0.0, |k| k as f64 / 1000.0));
+        r
+    };
+    let lim_down = mbit_row("Download (Mbit/s)", base.limit.down_kbit);
+    let lim_up = mbit_row("Upload (Mbit/s)", base.limit.up_kbit);
+    limit_group.add(&lim_down);
+    limit_group.add(&lim_up);
+
+    let access_group = adw::PreferencesGroup::builder()
+        .title("Who can join")
+        .description(
+            "Blocked devices are turned away even with the password. Phones with a private (randomized) MAC use a \
+             different address per network: block or allow the address shown for this hotspot.",
+        )
+        .build();
+    let allow_only = adw::SwitchRow::builder()
+        .title("Only allowed devices")
+        .subtitle("Everyone not on the allowed list is turned away")
+        .active(base.mac_allow_only)
+        .build();
+    access_group.add(&allow_only);
+
+    let bridge_group = adw::PreferencesGroup::builder()
+        .title("Bridged mode")
+        .description("Put devices directly on a wired network, as if plugged into its router.")
+        .build();
+    let bridged = adw::SwitchRow::builder()
+        .title("Bridge to an existing network")
+        .subtitle("Devices get their addresses from that network's router")
+        .active(base.bridged)
+        .build();
+    let mut bridge_names: Vec<String> = ifs.bridges.iter().map(|b| b.name.clone()).collect();
+    if !base.bridge.is_empty() && !bridge_names.contains(&base.bridge) {
+        bridge_names.push(base.bridge.clone());
+    }
+    let bridge_labels: Vec<String> = bridge_names
+        .iter()
+        .map(|n| match ifs.bridges.iter().find(|b| &b.name == n) {
+            Some(b) if !b.ports.is_empty() => format!("{n} ({})", b.ports.join(", ")),
+            Some(_) => format!("{n} (no ports)"),
+            None => format!("{n} (not found)"),
+        })
+        .collect();
+    let bridge_refs: Vec<&str> = bridge_labels.iter().map(String::as_str).collect();
+    let bridge = adw::ComboRow::builder().title("Bridge").model(&gtk::StringList::new(&bridge_refs)).build();
+    bridge.set_selected(bridge_names.iter().position(|n| *n == base.bridge).unwrap_or(0) as u32);
+    let guide_text = match ifs.wired.first() {
+        _ if !ifs.bridges.is_empty() => String::new(),
+        Some(eth) => format!(
+            "There is no bridge yet. Create one on your wired connection {eth} with NetworkManager, then reopen this window:\n\n\
+             nmcli con add type bridge ifname br0 con-name br0 stp no\n\
+             nmcli con add type bridge-slave ifname {eth} master br0\n\
+             nmcli con up br0\n\n\
+             This computer then reaches the network through br0 instead of {eth}."
+        ),
+        None => "Bridging needs a wired connection. A Wi-Fi connection cannot carry other devices' traffic \
+                 (except in 4-address mode, which few routers support). Connect this computer by Ethernet first."
+            .into(),
+    };
+    let guide = adw::ActionRow::builder()
+        .title("How to set it up")
+        .subtitle(glib::markup_escape_text(&guide_text))
+        .subtitle_selectable(true)
+        .subtitle_lines(0)
+        .build();
+    guide.set_visible(!guide_text.is_empty());
+    bridge.set_visible(!bridge_names.is_empty());
+    bridge_group.add(&bridged);
+    bridge_group.add(&bridge);
+    bridge_group.add(&guide);
 
     let leases_group = adw::PreferencesGroup::builder()
         .title("Reserved addresses")
@@ -440,6 +593,47 @@ fn show(ui: &Rc<Ui>, base: Profile, is_new: bool, ifs: Interfaces) {
             rows.borrow_mut().push(row);
         }
     }
+    let mac_text: fn(&String) -> (String, String) =
+        |m| (m.clone(), if apctl_common::is_random_mac(m) { "private (randomized) address".into() } else { String::new() });
+    let mac_list = |title: &str, desc: &str, macs: &[String]| {
+        let group = adw::PreferencesGroup::builder().title(title).description(desc).build();
+        let add = gtk::Button::builder().icon_name("list-add-symbolic").tooltip_text("Add a device").css_classes(["flat"]).build();
+        group.set_header_suffix(Some(&add));
+        let items: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(macs.to_vec()));
+        let rows: Rc<RefCell<Vec<adw::ActionRow>>> = Rc::default();
+        let slot: Rc<RefCell<Option<Edit<String>>>> = Rc::default();
+        let (g, rs, its, sl, w) = (group.clone(), rows.clone(), items.clone(), slot.clone(), win.clone());
+        let ed: Edit<String> = Rc::new(move |i, m: String| {
+            let (g, rs, its, sl) = (g.clone(), rs.clone(), its.clone(), sl.clone());
+            ask(&w, "Edit device", &[("MAC address", m.as_str())], move |v| {
+                let mac = normalize_mac(&v[0]).ok_or("invalid MAC address")?;
+                if let Some(x) = its.borrow_mut().get_mut(i) {
+                    *x = mac;
+                }
+                if let Some(e) = sl.borrow().as_ref() {
+                    render_list(&g, &rs, &its, mac_text, e);
+                }
+                Ok(())
+            });
+        });
+        *slot.borrow_mut() = Some(ed.clone());
+        render_list(&group, &rows, &items, mac_text, &ed);
+        let (g, rs, its, w) = (group.clone(), rows.clone(), items.clone(), win.clone());
+        add.connect_clicked(move |_| {
+            let (g, rs, its, ed) = (g.clone(), rs.clone(), its.clone(), ed.clone());
+            ask(&w, "Add a device", &[("MAC address", "")], move |v| {
+                let mac = normalize_mac(&v[0]).ok_or("invalid MAC address")?;
+                if !its.borrow().contains(&mac) {
+                    its.borrow_mut().push(mac);
+                }
+                render_list(&g, &rs, &its, mac_text, &ed);
+                Ok(())
+            });
+        });
+        (group, items)
+    };
+    let (allowed_group, allowed) = mac_list("Allowed devices", "Used when only allowed devices may join.", &base.allowed_macs);
+    let (blocked_group, blocked) = mac_list("Blocked devices", "Never allowed to join this hotspot.", &base.blocked_macs);
     let lease_text: fn(&Reservation) -> (String, String) =
         |r| (r.hostname.clone().unwrap_or_else(|| r.mac.clone()), format!("{} → {}", r.mac, r.ip));
     let record_text: fn(&DnsRecord) -> (String, String) = |d| (d.name.clone(), d.ip.to_string());
@@ -490,9 +684,52 @@ fn show(ui: &Rc<Ui>, base: Profile, is_new: bool, ifs: Interfaces) {
         render_list(&records_group, &record_rows, &records, record_text, &ed);
     }
 
+    // Bridged hotspots leave addressing, DNS and routing to the network's router.
+    let routed_only: Vec<gtk::Widget> = vec![
+        route.clone().upcast(),
+        vpn.clone().upcast(),
+        vpn_info.clone().upcast(),
+        dns.clone().upcast(),
+        address.clone().upcast(),
+        domain.clone().upcast(),
+        force_dns.clone().upcast(),
+        vpn_dns.clone().upcast(),
+        host_access.clone().upcast(),
+        home_network.clone().upcast(),
+        adblock.clone().upcast(),
+        limit_group.clone().upcast(),
+        leases_group.clone().upcast(),
+        records_group.clone().upcast(),
+    ];
+    let host_bc = host_broadcasts.clone();
+    let groups_desc: Vec<(adw::PreferencesGroup, String)> = [&routing, &local, &limit_group, &leases_group, &records_group]
+        .iter()
+        .map(|g| ((*g).clone(), g.description().map(|d| d.to_string()).unwrap_or_default()))
+        .collect();
+    let (b_combo, b_guide, ha) = (bridge.clone(), guide.clone(), host_access.clone());
+    let sync_bridged = move |on: bool| {
+        for w in &routed_only {
+            w.set_sensitive(!on);
+        }
+        host_bc.set_sensitive(!on && ha.is_active());
+        for (g, d) in &groups_desc {
+            let note = "Greyed out in bridged mode: the network's router handles this.";
+            g.set_description(Some(if on { note } else { d.as_str() }));
+        }
+        b_combo.set_sensitive(on);
+        b_guide.set_sensitive(true);
+    };
+    sync_bridged(base.bridged);
+    bridged.connect_active_notify(move |r| sync_bridged(r.is_active()));
+
     page.add(&net);
+    page.add(&bridge_group);
     page.add(&routing);
     page.add(&local);
+    page.add(&limit_group);
+    page.add(&access_group);
+    page.add(&allowed_group);
+    page.add(&blocked_group);
     page.add(&leases_group);
     page.add(&records_group);
     page.add(&radio);
@@ -584,10 +821,28 @@ fn show(ui: &Rc<Ui>, base: Profile, is_new: bool, ifs: Interfaces) {
             p.domain = domain.text().trim().to_ascii_lowercase();
             p.force_dns = force_dns.is_active();
             p.vpn_dns = vpn_dns.is_active();
+            p.host_broadcasts = host_broadcasts.is_active();
+            p.host_access = host_access.is_active();
             p.adblock = adblock.is_active();
             p.auto_off_minutes = auto_off_vals.get(auto_off.selected() as usize).copied().filter(|m| *m > 0);
             p.reservations = leases.borrow().clone();
             p.dns_records = records.borrow().clone();
+            p.home_network = home_network.is_active();
+            let kbit = |r: &adw::SpinRow| Some((r.value() * 1000.0).round() as u32).filter(|k| *k > 0);
+            p.limit = apctl_common::SpeedLimit { down_kbit: kbit(&lim_down), up_kbit: kbit(&lim_up) };
+            p.mac_allow_only = allow_only.is_active();
+            p.allowed_macs = allowed.borrow().clone();
+            p.blocked_macs = blocked.borrow().clone();
+            if p.mac_allow_only && p.allowed_macs.is_empty() {
+                return err("Add at least one allowed device, or nobody can join".into());
+            }
+            p.bridged = bridged.is_active();
+            if let Some(n) = bridge_names.get(bridge.selected() as usize) {
+                p.bridge = n.clone();
+            }
+            if p.bridged && p.bridge.is_empty() {
+                return err("Bridged mode needs a bridge; see How to set it up".into());
+            }
 
             if let Err(e) = p.validate() {
                 if !(p.address.is_none() && e.contains("address")) {

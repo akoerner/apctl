@@ -237,6 +237,14 @@ pub struct Profile {
     /// domains configured for the VPN interface.
     #[serde(default = "default_true")]
     pub vpn_dns: bool,
+    /// Repeat this computer's UDP broadcasts on the hotspot, so LAN discovery in apps and
+    /// games running here reaches the devices.
+    #[serde(default)]
+    pub host_broadcasts: bool,
+    /// Devices may reach any service on this computer. Off leaves them only DHCP, DNS and
+    /// ping, as on a guest network.
+    #[serde(default = "default_true")]
+    pub host_access: bool,
     #[serde(default)]
     pub adblock: bool,
     /// Turn the hotspot off after this many minutes without any connected client.
@@ -253,6 +261,94 @@ pub struct Profile {
     pub reservations: Vec<Reservation>,
     #[serde(default)]
     pub dns_records: Vec<DnsRecord>,
+    /// Only devices on `allowed_macs` may join.
+    #[serde(default)]
+    pub mac_allow_only: bool,
+    #[serde(default)]
+    pub allowed_macs: Vec<String>,
+    /// Devices that may never join, whatever `mac_allow_only` says.
+    #[serde(default)]
+    pub blocked_macs: Vec<String>,
+    /// Pauses, route overrides and speed limits for single devices.
+    #[serde(default)]
+    pub devices: Vec<DeviceRule>,
+    /// Speed cap for the whole hotspot.
+    #[serde(default)]
+    pub limit: SpeedLimit,
+    /// Devices can discover and use the network this computer is connected to
+    /// (printers, TVs, consoles), also while the hotspot routes through the VPN.
+    #[serde(default)]
+    pub home_network: bool,
+    /// Join the hotspot to an existing bridge: devices land on that network directly and
+    /// get addresses from its router. Routing, DNS and ad blocking are then the router's job.
+    #[serde(default)]
+    pub bridged: bool,
+    #[serde(default)]
+    pub bridge: String,
+}
+
+/// Speed caps in kbit/s; `None` is unlimited.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SpeedLimit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_kbit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_kbit: Option<u32>,
+}
+
+impl SpeedLimit {
+    pub fn is_none(&self) -> bool {
+        self.down_kbit.is_none() && self.up_kbit.is_none()
+    }
+}
+
+/// Settings for one device on a hotspot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct DeviceRule {
+    pub mac: String,
+    /// Internet paused until this Unix time; 0 pauses until resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_until: Option<u64>,
+    /// Route for this device instead of the hotspot's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<RouteMode>,
+    #[serde(default, skip_serializing_if = "SpeedLimit::is_none")]
+    pub limit: SpeedLimit,
+}
+
+impl DeviceRule {
+    pub fn paused(&self, now: u64) -> bool {
+        self.paused_until.is_some_and(|t| t == 0 || t > now)
+    }
+
+    /// Nothing left to apply: no pause in effect, no route, no limit.
+    pub fn is_empty(&self, now: u64) -> bool {
+        !self.paused(now) && self.route.is_none() && self.limit.is_none()
+    }
+}
+
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Unix time of the last local midnight, so "today" follows the user's clock.
+pub fn local_midnight(now: u64) -> u64 {
+    let t = now as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return now - now % 86400;
+    }
+    now.saturating_sub((tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec) as u64)
+}
+
+/// The next time the local clock shows `hour:minute`.
+pub fn next_local_time(now: u64, hour: u64, minute: u64) -> u64 {
+    let at = local_midnight(now) + hour * 3600 + minute * 60;
+    if at > now {
+        at
+    } else {
+        at + 86400
+    }
 }
 
 /// Fixed address (and optional name) for a client MAC.
@@ -305,13 +401,44 @@ impl Profile {
             domain: default_domain(),
             force_dns: true,
             vpn_dns: true,
+            host_broadcasts: false,
+            host_access: true,
             adblock: false,
             auto_off_minutes: None,
             wps: false,
             dedicated: false,
             reservations: Vec::new(),
             dns_records: Vec::new(),
+            mac_allow_only: false,
+            allowed_macs: Vec::new(),
+            blocked_macs: Vec::new(),
+            devices: Vec::new(),
+            limit: SpeedLimit::default(),
+            home_network: false,
+            bridged: false,
+            bridge: String::new(),
         }
+    }
+
+    pub fn device(&self, mac: &str) -> Option<&DeviceRule> {
+        self.devices.iter().find(|d| d.mac.eq_ignore_ascii_case(mac))
+    }
+
+    /// Replaces the rule for its MAC; an empty rule removes it.
+    pub fn set_device(&mut self, rule: DeviceRule) {
+        let now = now_unix();
+        self.devices.retain(|d| !d.mac.eq_ignore_ascii_case(&rule.mac));
+        if !rule.is_empty(now) {
+            self.devices.push(rule);
+        }
+    }
+
+    pub fn is_blocked(&self, mac: &str) -> bool {
+        self.blocked_macs.iter().any(|m| m.eq_ignore_ascii_case(mac))
+    }
+
+    pub fn is_allowed(&self, mac: &str) -> bool {
+        self.allowed_macs.iter().any(|m| m.eq_ignore_ascii_case(mac))
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -402,6 +529,22 @@ impl Profile {
             if !valid_dns_name(&d.name) {
                 return Err(format!("invalid DNS name '{}'", d.name));
             }
+        }
+        for m in self.allowed_macs.iter().chain(&self.blocked_macs).chain(self.devices.iter().map(|d| &d.mac)) {
+            if normalize_mac(m).as_deref() != Some(m.as_str()) {
+                return Err(format!("invalid MAC address '{m}' (expected aa:bb:cc:dd:ee:ff)"));
+            }
+        }
+        if let Some(m) = self.blocked_macs.iter().find(|m| self.is_allowed(m)) {
+            return Err(format!("{m} is both allowed and blocked"));
+        }
+        for l in std::iter::once(&self.limit).chain(self.devices.iter().map(|d| &d.limit)) {
+            if l.down_kbit.into_iter().chain(l.up_kbit).any(|k| k < 64) {
+                return Err("speed limits must be at least 64 kbit/s".into());
+            }
+        }
+        if self.bridged && !valid_ifname(&self.bridge) {
+            return Err("bridged mode needs the name of an existing bridge, e.g. br0".into());
         }
         Ok(())
     }
@@ -592,6 +735,16 @@ pub struct Client {
     /// Where `hostname` came from: "reserved", "dhcp" or "mdns".
     #[serde(default)]
     pub name_source: Option<String>,
+    /// First time this device joined this hotspot.
+    #[serde(default)]
+    pub new_device: bool,
+    /// Bytes to and from the device during this connection.
+    #[serde(default)]
+    pub down_bytes: u64,
+    #[serde(default)]
+    pub up_bytes: u64,
+    #[serde(default)]
+    pub rule: Option<DeviceRule>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -626,6 +779,27 @@ pub struct SessionStatus {
     /// "waiting", "connected", "timed out", "failed" or "cancelled" for the last WPS attempt.
     #[serde(default)]
     pub wps_state: Option<String>,
+    #[serde(default)]
+    pub bridged: bool,
+    #[serde(default)]
+    pub home_network: bool,
+    #[serde(default)]
+    pub limit: SpeedLimit,
+    #[serde(default)]
+    pub mac_allow_only: bool,
+    #[serde(default)]
+    pub blocked_macs: Vec<String>,
+    /// Bytes through the hotspot today (local time).
+    #[serde(default)]
+    pub down_today: u64,
+    #[serde(default)]
+    pub up_today: u64,
+    /// e.g. "OpenVPN", "Tailscale", "WireGuard".
+    #[serde(default)]
+    pub vpn_provider: Option<String>,
+    /// Why routing through the VPN gives limited or no internet, e.g. no Tailscale exit node.
+    #[serde(default)]
+    pub vpn_note: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -875,6 +1049,113 @@ pub struct MetricsReport {
 
 pub const METRIC_RANGES: &[&str] = &["1h", "24h", "7d", "30d"];
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+pub struct UsagePoint {
+    pub t: u64,
+    pub down: u64,
+    pub up: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct DeviceUsage {
+    pub mac: String,
+    pub name: Option<String>,
+    pub down: u64,
+    pub up: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct HotspotUsage {
+    pub profile: String,
+    pub down: u64,
+    pub up: u64,
+    pub series: Vec<UsagePoint>,
+    pub devices: Vec<DeviceUsage>,
+}
+
+/// Data through the hotspots over a range ("24h", "7d", "30d").
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct UsageReport {
+    pub range: String,
+    pub step_secs: u64,
+    pub hotspots: Vec<HotspotUsage>,
+}
+
+/// Something worth telling the user about, sent as the daemon's `HotspotEvent` signal.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum EventKind {
+    DeviceConnected,
+    DeviceDisconnected,
+    NewDevice,
+    DeviceBlocked,
+    HotspotStarted,
+    HotspotStopped,
+    HotspotProblem,
+    VpnDown,
+    VpnUp,
+    BlocklistFailed,
+}
+
+impl EventKind {
+    pub const ALL: [EventKind; 10] = [
+        EventKind::NewDevice,
+        EventKind::DeviceConnected,
+        EventKind::DeviceDisconnected,
+        EventKind::DeviceBlocked,
+        EventKind::HotspotStarted,
+        EventKind::HotspotStopped,
+        EventKind::HotspotProblem,
+        EventKind::VpnDown,
+        EventKind::VpnUp,
+        EventKind::BlocklistFailed,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            EventKind::NewDevice => "A new device joins",
+            EventKind::DeviceConnected => "A device connects",
+            EventKind::DeviceDisconnected => "A device disconnects",
+            EventKind::DeviceBlocked => "A blocked device tries to join",
+            EventKind::HotspotStarted => "A hotspot starts",
+            EventKind::HotspotStopped => "A hotspot stops",
+            EventKind::HotspotProblem => "A hotspot has a problem",
+            EventKind::VpnDown => "The VPN goes down",
+            EventKind::VpnUp => "The VPN comes back",
+            EventKind::BlocklistFailed => "Updating block lists fails",
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EventKind::NewDevice => "new-device",
+            EventKind::DeviceConnected => "device-connected",
+            EventKind::DeviceDisconnected => "device-disconnected",
+            EventKind::DeviceBlocked => "device-blocked",
+            EventKind::HotspotStarted => "hotspot-started",
+            EventKind::HotspotStopped => "hotspot-stopped",
+            EventKind::HotspotProblem => "hotspot-problem",
+            EventKind::VpnDown => "vpn-down",
+            EventKind::VpnUp => "vpn-up",
+            EventKind::BlocklistFailed => "blocklist-failed",
+        }
+    }
+
+    /// Off unless chosen: connects and disconnects can be frequent.
+    pub fn default_on(&self) -> bool {
+        !matches!(self, EventKind::DeviceConnected | EventKind::DeviceDisconnected | EventKind::HotspotStarted)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Event {
+    pub kind: EventKind,
+    pub profile: Option<String>,
+    pub mac: Option<String>,
+    pub title: String,
+    pub body: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct DomainCheck {
     pub domain: String,
@@ -960,6 +1241,38 @@ impl WifiIface {
 pub struct Interfaces {
     pub wifi: Vec<WifiIface>,
     pub vpn: Vec<String>,
+    #[serde(default)]
+    pub vpns: Vec<VpnIface>,
+    /// Existing Linux bridges, for bridged hotspots.
+    #[serde(default)]
+    pub bridges: Vec<BridgeInfo>,
+    /// Wired Ethernet interfaces, which a bridge can be built on.
+    #[serde(default)]
+    pub wired: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct VpnIface {
+    pub name: String,
+    pub provider: String,
+    /// Connected and carrying traffic.
+    pub up: bool,
+    /// Carries all traffic, not only some networks (e.g. Tailscale with an exit node).
+    pub full_tunnel: bool,
+    pub networks: Vec<String>,
+    pub note: Option<String>,
+}
+
+impl VpnIface {
+    pub fn label(&self) -> String {
+        format!("{} ({})", self.name, self.provider)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct BridgeInfo {
+    pub name: String,
+    pub ports: Vec<String>,
 }
 
 #[zbus::proxy(
@@ -989,9 +1302,18 @@ pub trait Daemon {
     fn wps_push_button(&self, profile: &str) -> zbus::Result<()>;
     fn wps_pin(&self, profile: &str, pin: &str) -> zbus::Result<()>;
     fn wps_cancel(&self, profile: &str) -> zbus::Result<()>;
+    /// `rule_json` is a [`DeviceRule`]; one with nothing set removes the device's rule.
+    fn set_device(&self, profile: &str, rule_json: &str) -> zbus::Result<()>;
+    /// `list` is "blocked", "allowed" or "none".
+    fn set_mac_access(&self, profile: &str, mac: &str, list: &str) -> zbus::Result<()>;
+    fn get_usage(&self, range: &str) -> zbus::Result<String>;
+    fn reset_usage(&self) -> zbus::Result<()>;
 
     #[zbus(signal)]
     fn status_changed(&self) -> zbus::Result<()>;
+    /// `event_json` is an [`Event`].
+    #[zbus(signal)]
+    fn hotspot_event(&self, event_json: &str) -> zbus::Result<()>;
 }
 
 pub fn parse<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T, String> {

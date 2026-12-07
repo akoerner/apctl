@@ -155,7 +155,7 @@ fn nobody_uid() -> Option<u32> {
 }
 
 fn is_vpn(link: &str) -> bool {
-    sys::vpn_ifaces().iter().any(|v| v == link)
+    crate::vpn::is_vpn_iface(link)
 }
 
 impl HostDns {

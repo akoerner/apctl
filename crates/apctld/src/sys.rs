@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use apctl_common::{Client, Link, WifiIface};
+use apctl_common::{valid_ifname, Client, Link, WifiIface};
 use ipnet::Ipv4Net;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -64,7 +64,7 @@ pub fn iface_exists(name: &str) -> bool {
     Path::new("/sys/class/net").join(name).exists()
 }
 
-fn read_sys(path: &str) -> Option<String> {
+pub(crate) fn read_sys(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
@@ -113,17 +113,6 @@ pub fn wifi_ifaces() -> Vec<String> {
     list_ifaces()
         .into_iter()
         .filter(|i| !i.starts_with("apctl") && Path::new(&format!("/sys/class/net/{i}/phy80211")).exists())
-        .collect()
-}
-
-/// Point-to-point style interfaces without a link layer: WireGuard, tun-based VPNs.
-pub fn vpn_ifaces() -> Vec<String> {
-    list_ifaces()
-        .into_iter()
-        .filter(|i| {
-            let uevent = read_sys(&format!("/sys/class/net/{i}/uevent")).unwrap_or_default();
-            uevent.contains("DEVTYPE=wireguard") || read_sys(&format!("/sys/class/net/{i}/type")).as_deref() == Some("65534")
-        })
         .collect()
 }
 
@@ -293,29 +282,113 @@ pub fn parse_usable_freqs(out: &str) -> Vec<u32> {
     res
 }
 
-pub async fn station_macs(ap: &str) -> Vec<(String, Option<u64>)> {
+/// A station on our AP; byte counts are from the AP's side, so `rx` is the device's upload.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Station {
+    pub mac: String,
+    pub connected_secs: Option<u64>,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+pub async fn stations(ap: &str) -> Vec<Station> {
     let out = run("iw", &["dev", ap, "station", "dump"]).await.unwrap_or_default();
     parse_station_dump(&out)
 }
 
-pub fn parse_station_dump(out: &str) -> Vec<(String, Option<u64>)> {
-    let mut v: Vec<(String, Option<u64>)> = Vec::new();
+pub fn parse_station_dump(out: &str) -> Vec<Station> {
+    let mut v: Vec<Station> = Vec::new();
+    let num = |rest: &str| rest.split_whitespace().next().and_then(|s| s.parse().ok());
     for line in out.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("Station ") {
             if let Some(mac) = rest.split_whitespace().next() {
-                v.push((mac.to_ascii_lowercase(), None));
+                v.push(Station { mac: mac.to_ascii_lowercase(), ..Default::default() });
             }
-        } else if let Some(rest) = t.strip_prefix("connected time:") {
-            if let Some(last) = v.last_mut() {
-                last.1 = rest.split_whitespace().next().and_then(|s| s.parse().ok());
-            }
+            continue;
+        }
+        let Some(last) = v.last_mut() else { continue };
+        if let Some(rest) = t.strip_prefix("connected time:") {
+            last.connected_secs = num(rest);
+        } else if let Some(rest) = t.strip_prefix("rx bytes:") {
+            last.rx_bytes = num(rest).unwrap_or(0);
+        } else if let Some(rest) = t.strip_prefix("tx bytes:") {
+            last.tx_bytes = num(rest).unwrap_or(0);
         }
     }
     v
 }
 
-pub fn clients(stations: Vec<(String, Option<u64>)>, leases: &str) -> Vec<Client> {
+/// Bridges with their member ports.
+pub fn bridges() -> Vec<apctl_common::BridgeInfo> {
+    list_ifaces()
+        .into_iter()
+        .filter(|i| std::path::Path::new(&format!("/sys/class/net/{i}/bridge")).exists())
+        .map(|name| {
+            let mut ports: Vec<String> = std::fs::read_dir(format!("/sys/class/net/{name}/brif"))
+                .map(|rd| rd.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
+                .unwrap_or_default();
+            ports.sort();
+            apctl_common::BridgeInfo { name, ports }
+        })
+        .collect()
+}
+
+pub fn is_bridge(name: &str) -> bool {
+    valid_ifname(name) && std::path::Path::new(&format!("/sys/class/net/{name}/bridge")).exists()
+}
+
+/// Physical Ethernet adapters: link type 1, backed by a device, not wireless.
+pub fn wired_ifaces() -> Vec<String> {
+    list_ifaces()
+        .into_iter()
+        .filter(|i| {
+            let base = format!("/sys/class/net/{i}");
+            read_sys(&format!("{base}/type")).as_deref() == Some("1")
+                && std::path::Path::new(&format!("{base}/device")).exists()
+                && !std::path::Path::new(&format!("{base}/wireless")).exists()
+                && !std::path::Path::new(&format!("{base}/phy80211")).exists()
+        })
+        .collect()
+}
+
+/// IPv4 neighbours on an interface as (MAC, address); a bridged hotspot's devices get their
+/// addresses from the network's router, so this is where they show up.
+pub async fn neighbors(dev: &str) -> Vec<(String, Ipv4Addr)> {
+    let out = run("ip", &["-j", "-4", "neigh", "show", "dev", dev]).await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| {
+            let mac = n.get("lladdr")?.as_str()?.to_ascii_lowercase();
+            let ip = n.get("dst")?.as_str()?.parse().ok()?;
+            Some((mac, ip))
+        })
+        .collect()
+}
+
+/// IPv4 subnets configured on an interface, with the interface's own address.
+pub async fn iface_subnets(dev: &str) -> Vec<Ipv4Net> {
+    let out = run("ip", &["-j", "-4", "addr", "show", "dev", dev]).await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|i| i.get("addr_info").and_then(|a| a.as_array()).cloned().unwrap_or_default())
+        .filter_map(|a| {
+            let ip: Ipv4Addr = a.get("local")?.as_str()?.parse().ok()?;
+            let len = a.get("prefixlen")?.as_u64()? as u8;
+            Ipv4Net::new(ip, len).ok().filter(|n| n.prefix_len() < 32 && a.get("scope").and_then(|s| s.as_str()) == Some("global"))
+        })
+        .collect()
+}
+
+pub fn is_tunnel(iface: &str) -> bool {
+    read_sys(&format!("/sys/class/net/{iface}/type")).as_deref() == Some("65534")
+}
+
+pub fn clients(stations: Vec<Station>, leases: &str) -> Vec<Client> {
     let leases: Vec<(String, Ipv4Addr, Option<String>)> = leases
         .lines()
         .filter_map(|l| {
@@ -329,15 +402,19 @@ pub fn clients(stations: Vec<(String, Option<u64>)>, leases: &str) -> Vec<Client
         .collect();
     stations
         .into_iter()
-        .map(|(mac, secs)| {
-            let lease = leases.iter().find(|l| l.0 == mac);
+        .map(|st| {
+            let lease = leases.iter().find(|l| l.0 == st.mac);
             Client {
                 ip: lease.map(|l| l.1),
                 hostname: lease.and_then(|l| l.2.clone()),
-                mac,
-                connected_secs: secs,
+                mac: st.mac,
+                connected_secs: st.connected_secs,
                 reserved: false,
                 name_source: None,
+                new_device: false,
+                down_bytes: st.tx_bytes,
+                up_bytes: st.rx_bytes,
+                rule: None,
             }
         })
         .collect()
@@ -366,6 +443,99 @@ pub async fn main_routes() -> Vec<Ipv4Net> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// A route as `ip -j route` lists it, reduced to what identifies it in a table.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RouteSpec {
+    /// "unreachable", "blackhole", ...; None for ordinary routes.
+    pub typ: Option<String>,
+    pub dst: String,
+    pub via: Option<String>,
+    pub dev: Option<String>,
+    pub metric: u64,
+    pub src: Option<String>,
+    pub onlink: bool,
+}
+
+impl RouteSpec {
+    pub fn dev(dst: impl Into<String>, dev: impl Into<String>) -> Self {
+        RouteSpec { typ: None, dst: dst.into(), via: None, dev: Some(dev.into()), metric: 0, src: None, onlink: false }
+    }
+
+    pub fn from_json(r: &serde_json::Value) -> Option<Self> {
+        let s = |k: &str| r.get(k).and_then(|v| v.as_str()).map(String::from);
+        Some(RouteSpec {
+            typ: s("type").filter(|t| t != "unicast"),
+            dst: s("dst")?,
+            via: s("gateway"),
+            dev: s("dev"),
+            metric: r.get("metric").and_then(|m| m.as_u64()).unwrap_or(0),
+            src: s("prefsrc"),
+            onlink: r.get("flags").and_then(|f| f.as_array()).is_some_and(|f| f.iter().any(|x| x == "onlink")),
+        })
+    }
+
+    /// Identity in a table, ignoring details the kernel may fill in or drop.
+    fn key(&self) -> (Option<&str>, &str, Option<&str>, Option<&str>, u64) {
+        (self.typ.as_deref(), &self.dst, self.via.as_deref(), self.dev.as_deref(), self.metric)
+    }
+
+    pub fn args(&self, verb: &str, table: &str) -> Vec<String> {
+        let mut a: Vec<String> = vec!["route".into(), verb.into()];
+        if let Some(t) = &self.typ {
+            a.push(t.clone());
+        }
+        a.push(self.dst.clone());
+        if let Some(v) = &self.via {
+            a.extend(["via".into(), v.clone()]);
+        }
+        if let Some(d) = &self.dev {
+            a.extend(["dev".into(), d.clone()]);
+        }
+        if self.metric != 0 {
+            a.extend(["metric".into(), self.metric.to_string()]);
+        }
+        if verb != "del" {
+            if let Some(src) = &self.src {
+                a.extend(["src".into(), src.clone()]);
+            }
+            if self.onlink {
+                a.push("onlink".into());
+            }
+        }
+        a.extend(["table".into(), table.into()]);
+        a
+    }
+}
+
+pub async fn table_routes(table: &str) -> Vec<RouteSpec> {
+    let out = run("ip", &["-j", "-4", "route", "show", "table", table]).await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+    v.as_array().into_iter().flatten().filter_map(RouteSpec::from_json).collect()
+}
+
+/// Makes a routing table hold exactly `want`; routes whose device is gone are skipped and
+/// come back on a later call. Routes without a gateway go first so gateways resolve.
+pub async fn sync_table(table: &str, want: &[RouteSpec]) {
+    let have = table_routes(table).await;
+    for r in &have {
+        if !want.iter().any(|w| w.key() == r.key()) {
+            let args = r.args("del", table);
+            let _ = run("ip", &args.iter().map(String::as_str).collect::<Vec<_>>()).await;
+        }
+    }
+    let mut add: Vec<&RouteSpec> = want
+        .iter()
+        .filter(|w| !have.iter().any(|r| r.key() == w.key()) && w.dev.as_deref().is_none_or(iface_exists))
+        .collect();
+    add.sort_by_key(|r| r.via.is_some());
+    for r in add {
+        let args = r.args("replace", table);
+        if let Err(e) = run("ip", &args.iter().map(String::as_str).collect::<Vec<_>>()).await {
+            log::debug!("{e:#}");
+        }
+    }
 }
 
 pub async fn rule_priorities() -> Vec<u32> {
@@ -494,10 +664,11 @@ pub mod firewalld {
 
     /// Moves `wanted` into the trusted zone and takes `added` interfaces that are no longer
     /// wanted out of it. Returns what is in the zone now on our behalf.
-    pub async fn sync(added: &[String], wanted: &[String]) -> Vec<String> {
+    pub async fn sync(added: &[String], wanted: &[String]) -> (Vec<String>, Vec<String>) {
         if !running().await {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
+        let mut errors = Vec::new();
         for i in added.iter().filter(|i| !wanted.contains(i)) {
             let _ = cmd(&["--zone", ZONE, "--remove-interface", i]).await;
         }
@@ -510,10 +681,15 @@ pub mod firewalld {
             }
             match cmd(&["--zone", ZONE, "--change-interface", i]).await {
                 Ok(_) => now.push(i.clone()),
-                Err(e) => log::warn!("firewalld: adding {i} to zone {ZONE}: {e:#}"),
+                Err(e) => {
+                    log::warn!("firewalld: adding {i} to zone {ZONE}: {e:#}");
+                    errors.push(format!(
+                        "firewalld would not put {i} in the {ZONE} zone ({e}); devices may reach this computer only for DHCP and DNS"
+                    ));
+                }
             }
         }
-        now
+        (now, errors)
     }
 
     pub async fn remove_stale() {
@@ -579,8 +755,7 @@ pub mod ipt {
 
     /// Accept rules for every AP interface (named apctl* or dedicated adapters); stale ones go.
     pub async fn ensure(ifaces: &[String]) -> Vec<String> {
-        let mut names: Vec<String> = vec!["apctl+".into()];
-        names.extend(ifaces.iter().filter(|i| !i.starts_with("apctl")).cloned());
+        let names = ap_names(ifaces);
         let mut done = Vec::new();
         for tool in TOOLS {
             if !usable(tool).await {
@@ -616,16 +791,191 @@ pub mod ipt {
     }
 
     pub async fn remove() {
+        remove_from(&["DOCKER-USER", "FORWARD"]).await;
+    }
+
+    async fn remove_from(chains: &[&str]) {
         for tool in TOOLS {
             if !usable(tool).await {
                 continue;
             }
-            for chain in ["DOCKER-USER", "FORWARD"] {
+            for chain in chains {
                 for mut rule in ours(tool, chain).await {
                     rule[0] = "-D".into();
                     rule.insert(0, "-w".into());
                     let _ = run_s(tool, rule).await;
                 }
+            }
+        }
+    }
+
+    /// Lets hotspot devices reach this computer when INPUT drops by default (ufw, hand-made
+    /// rules): DHCP, DNS and apps they talk to directly, like LAN games.
+    pub async fn ensure_input(ifaces: &[String]) -> Vec<String> {
+        let names = ap_names(ifaces);
+        let mut done = Vec::new();
+        for tool in TOOLS {
+            if !usable(tool).await {
+                continue;
+            }
+            let policy = run(tool, &["-w", "-S", "INPUT"]).await.unwrap_or_default();
+            if policy.lines().next() != Some("-P INPUT DROP") {
+                continue;
+            }
+            for rule in ours(tool, "INPUT").await {
+                let iface = rule.iter().position(|a| a == "-i").and_then(|i| rule.get(i + 1));
+                if iface.is_some_and(|i| !names.contains(i)) {
+                    let mut del = rule.clone();
+                    del[0] = "-D".into();
+                    del.insert(0, "-w".into());
+                    let _ = run_s(tool, del).await;
+                }
+            }
+            for name in &names {
+                let [rule, _] = rules(name);
+                let mut check = vec!["-w".to_string(), "-C".into(), "INPUT".into()];
+                check.extend(rule.iter().cloned());
+                if run_s(tool, check).await.is_err() {
+                    let mut ins = vec!["-w".to_string(), "-I".into(), "INPUT".into(), "1".into()];
+                    ins.extend(rule);
+                    match run_s(tool, ins).await {
+                        Ok(_) => log::info!("allowed traffic from {name} to this computer in {tool} INPUT"),
+                        Err(e) => log::warn!("{e:#}"),
+                    }
+                }
+            }
+            done.push(format!("{tool}/INPUT"));
+        }
+        done
+    }
+
+    pub async fn remove_input() {
+        remove_from(&["INPUT"]).await;
+    }
+
+    fn ap_names(ifaces: &[String]) -> Vec<String> {
+        let mut names: Vec<String> = vec!["apctl+".into()];
+        names.extend(ifaces.iter().filter(|i| !i.starts_with("apctl")).cloned());
+        names
+    }
+}
+
+/// Accept rules for hotspot interfaces in other nftables tables whose input or forward
+/// chain drops by default: a drop there wins over an accept in our table.
+pub mod nft_patch {
+    use super::*;
+
+    const TAG: &str = "comment \"apctl\"";
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum Hook {
+        Input,
+        Forward,
+    }
+
+    impl Hook {
+        fn name(self) -> &'static str {
+            match self {
+                Hook::Input => "input",
+                Hook::Forward => "forward",
+            }
+        }
+
+        /// (match direction, rule body) per interface.
+        fn rules(self) -> &'static [(&'static str, &'static str)] {
+            match self {
+                Hook::Input => &[("iifname", "accept")],
+                Hook::Forward => &[("iifname", "accept"), ("oifname", "ct state established,related accept")],
+            }
+        }
+    }
+
+    struct Chain {
+        family: String,
+        table: String,
+        name: String,
+    }
+
+    /// Chains managed by iptables (ip/ip6 "filter" with upper-case names) and by firewalld
+    /// are handled through those tools instead.
+    async fn chains(hook: Hook, only_dropping: bool) -> Vec<Chain> {
+        let out = run("nft", &["-j", "list", "chains"]).await.unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+        let mut res = Vec::new();
+        for it in v.get("nftables").and_then(|n| n.as_array()).into_iter().flatten() {
+            let Some(c) = it.get("chain") else { continue };
+            let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let (family, table, name) = (s("family"), s("table"), s("name"));
+            let iptables = matches!(family.as_str(), "ip" | "ip6") && table == "filter" && matches!(name.as_str(), "INPUT" | "FORWARD");
+            if s("hook") != hook.name() || table == "apctl" || table == "firewalld" || iptables {
+                continue;
+            }
+            if !matches!(family.as_str(), "ip" | "ip6" | "inet") || (only_dropping && s("policy") != "drop") {
+                continue;
+            }
+            res.push(Chain { family, table, name });
+        }
+        res
+    }
+
+    async fn ours(c: &Chain) -> Vec<(String, String, String)> {
+        let out = run("nft", &["-a", "list", "chain", &c.family, &c.table, &c.name]).await.unwrap_or_default();
+        parse_ours(&out)
+    }
+
+    /// Our rules in a chain listing as (direction, interface, handle).
+    pub(super) fn parse_ours(listing: &str) -> Vec<(String, String, String)> {
+        listing
+            .lines()
+            .filter(|l| l.contains(TAG))
+            .filter_map(|l| {
+                let dir = ["iifname", "oifname"].into_iter().find(|d| l.contains(&format!("{d} \"")))?;
+                let iface = l.split(&format!("{dir} \"")).nth(1)?.split('"').next()?.to_string();
+                let handle = l.rsplit("# handle ").next()?.trim().to_string();
+                Some((dir.to_string(), iface, handle))
+            })
+            .collect()
+    }
+
+    pub async fn ensure(hook: Hook, ifaces: &[String]) -> Vec<String> {
+        if !has_program("nft").await {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = vec!["apctl*".into()];
+        names.extend(ifaces.iter().filter(|i| !i.starts_with("apctl")).cloned());
+        let mut done = Vec::new();
+        for c in chains(hook, true).await {
+            let have = ours(&c).await;
+            for (_, iface, handle) in &have {
+                if !names.contains(iface) {
+                    let _ = run("nft", &["delete", "rule", &c.family, &c.table, &c.name, "handle", handle]).await;
+                }
+            }
+            // Inserted in reverse so they end up in order at the top.
+            for name in &names {
+                for (dir, body) in hook.rules().iter().rev() {
+                    if have.iter().any(|(d, i, _)| d == dir && i == name) {
+                        continue;
+                    }
+                    let rule = format!("insert rule {} {} {} {dir} \"{name}\" {body} {TAG}\n", c.family, c.table, c.name);
+                    match run_input("nft", &["-f", "-"], Some(&rule)).await {
+                        Ok(_) => log::info!("allowed {} traffic for {name} in nft {} {}/{}", hook.name(), c.family, c.table, c.name),
+                        Err(e) => log::warn!("nft {} {}/{}: {e:#}", c.family, c.table, c.name),
+                    }
+                }
+            }
+            done.push(format!("{} {}/{}", c.family, c.table, c.name));
+        }
+        done
+    }
+
+    pub async fn remove(hook: Hook) {
+        if !has_program("nft").await {
+            return;
+        }
+        for c in chains(hook, false).await {
+            for (_, _, handle) in ours(&c).await {
+                let _ = run("nft", &["delete", "rule", &c.family, &c.table, &c.name, "handle", &handle]).await;
             }
         }
     }
@@ -841,6 +1191,10 @@ mod tests {
         assert!(parse_nm("10.8.0.1\n\n").default);
         let wq = parse_wg_quick("[Interface]\nPrivateKey = x\nDNS = 10.8.0.1, fd00::1, corp.example\n[Peer]\n");
         assert_eq!((wq.servers, wq.domains, wq.default), (vec![Ipv4Addr::new(10, 8, 0, 1)], vec!["corp.example".into()], true));
+        let listing = "table inet filter {\n\tchain input { # handle 1\n\t\ttype filter hook input priority filter; policy drop;\n\t\tiifname \"apctl*\" accept comment \"apctl\" # handle 9\n\t\tct state established accept # handle 4\n\t}\n}\n";
+        assert_eq!(nft_patch::parse_ours(listing), vec![("iifname".into(), "apctl*".into(), "9".into())]);
+        let fwd = "\t\toifname \"apctl0\" ct state established,related accept comment \"apctl\" # handle 12\n";
+        assert_eq!(nft_patch::parse_ours(fwd), vec![("oifname".into(), "apctl0".into(), "12".into())]);
         assert_eq!(nm::parse_state("50 (connecting (configuring))\n"), Some(50));
         assert_eq!(nm::parse_state("100 (connected)"), Some(100));
         assert_eq!(nm::parse_state(""), None);
@@ -900,12 +1254,13 @@ Band 2:
 
     #[test]
     fn stations_and_leases() {
-        let dump = "Station AA:bb:cc:dd:ee:01 (on apctl0)\n\tinactive time:\t10 ms\n\tconnected time:\t42 seconds\nStation aa:bb:cc:dd:ee:02 (on apctl0)\n";
+        let dump = "Station AA:bb:cc:dd:ee:01 (on apctl0)\n\tinactive time:\t10 ms\n\trx bytes:\t5000\n\ttx bytes:\t90000\n\tconnected time:\t42 seconds\nStation aa:bb:cc:dd:ee:02 (on apctl0)\n";
         let leases = "1700000000 aa:bb:cc:dd:ee:01 10.77.0.23 phone 01:aa\n1700000000 aa:bb:cc:dd:ee:02 10.77.0.24 * *\n";
         let c = clients(parse_station_dump(dump), leases);
         assert_eq!(c.len(), 2);
         assert_eq!(c[0].hostname.as_deref(), Some("phone"));
         assert_eq!(c[0].connected_secs, Some(42));
+        assert_eq!((c[0].down_bytes, c[0].up_bytes), (90000, 5000));
         assert_eq!(c[1].ip, Some(Ipv4Addr::new(10, 77, 0, 24)));
         assert_eq!(c[1].hostname, None);
     }

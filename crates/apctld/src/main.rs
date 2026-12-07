@@ -1,4 +1,5 @@
 mod adblock;
+mod bcast_relay;
 mod conf;
 mod daemon;
 mod host_dns;
@@ -8,8 +9,11 @@ mod dbus;
 mod nft;
 mod proc;
 mod profiles;
+mod reflect;
 mod sleep;
 mod sys;
+mod usage;
+mod vpn;
 
 use std::process::Stdio;
 use std::sync::Arc;
@@ -77,6 +81,13 @@ async fn adblock_updates(daemon: Arc<Mutex<Daemon>>, mut rx: mpsc::UnboundedRece
         let compiled = tokio::task::spawn_blocking(move || adblock::compile(&compile_cfg, &compile_dir)).await;
 
         let mut d = daemon.lock().await;
+        let failed: Vec<String> = results
+            .iter()
+            .filter_map(|(id, r)| r.as_ref().err().map(|e| format!("{}: {e:#}", cfg.lists.iter().find(|l| &l.id == id).map_or(id.as_str(), |l| l.name.as_str()))))
+            .collect();
+        if !failed.is_empty() {
+            d.emit_global(apctl_common::EventKind::BlocklistFailed, "Block list update failed", failed.join("\n"));
+        }
         for (id, r) in results {
             let idx = match d.adblock.states.iter().position(|s| s.id == id) {
                 Some(i) => i,
@@ -132,7 +143,8 @@ async fn main() -> Result<()> {
     let (tx, rx) = watch::channel(Status::default());
     let (update_tx, update_rx) = mpsc::unbounded_channel();
     let (query_tx, mut query_rx) = mpsc::unbounded_channel::<(String, String)>();
-    let mut d = Daemon::new(Paths::from_env(), tx, update_tx, query_tx).await;
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let mut d = Daemon::new(Paths::from_env(), tx, update_tx, query_tx, event_tx).await;
     let metrics = d.metrics.clone();
     tokio::spawn(async move {
         while let Some((source, line)) = query_rx.recv().await {
@@ -144,7 +156,7 @@ async fn main() -> Result<()> {
     let daemon = Arc::new(Mutex::new(d));
     let kick = Arc::new(Notify::new());
 
-    let conn = dbus::serve(daemon.clone(), rx, kick.clone()).await?;
+    let conn = dbus::serve(daemon.clone(), rx, kick.clone(), event_rx).await?;
     log::info!("apctld ready on the system bus as {}", apctl_common::BUS_NAME);
 
     tokio::spawn(watch_iw_events(kick.clone()));

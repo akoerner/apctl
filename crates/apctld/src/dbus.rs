@@ -2,8 +2,11 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
-use apctl_common::{AdblockConfig, AdblockStatus, Interfaces, ListState, Profile, RouteMode, Status, BUS_NAME, OBJECT_PATH, POLKIT_ACTION};
-use tokio::sync::{watch, Mutex, Notify};
+use apctl_common::{
+    AdblockConfig, AdblockStatus, DeviceRule, Event, Interfaces, ListState, Profile, RouteMode, Status, BUS_NAME, OBJECT_PATH,
+    POLKIT_ACTION,
+};
+use tokio::sync::{mpsc, watch, Mutex, Notify};
 use zbus::message::Header;
 use zbus::names::BusName;
 use zbus::object_server::SignalEmitter;
@@ -155,7 +158,14 @@ impl Api {
                 for i in sys::wifi_ifaces() {
                     wifi.push(sys::wifi_info(&i).await);
                 }
-                Interfaces { wifi, vpn: sys::vpn_ifaces() }
+                let tunnels = crate::vpn::Scanner::default().scan(&crate::daemon::is_our_table).await;
+                Interfaces {
+                    wifi,
+                    vpn: tunnels.iter().map(|t| t.name.clone()).collect(),
+                    vpns: tunnels.iter().map(crate::vpn::Tunnel::info).collect(),
+                    bridges: sys::bridges(),
+                    wired: sys::wired_ifaces(),
+                }
             })
             .await?;
         Ok(serde_json::to_string(&ifs).unwrap_or_default())
@@ -248,14 +258,73 @@ impl Api {
         self.on_rt(async move { d.lock().await.wps(&profile, "WPS_CANCEL").await }).await?.map_err(failed)
     }
 
+    async fn set_device(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+        profile: String,
+        rule_json: String,
+    ) -> fdo::Result<()> {
+        let rule: DeviceRule = serde_json::from_str(&rule_json).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        authorize(conn, &hdr).await?;
+        let d = self.daemon.clone();
+        self.on_rt(async move { d.lock().await.set_device(&profile, rule).await }).await?.map_err(failed)?;
+        self.kick.notify_one();
+        Ok(())
+    }
+
+    async fn set_mac_access(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+        profile: String,
+        mac: String,
+        list: String,
+    ) -> fdo::Result<()> {
+        authorize(conn, &hdr).await?;
+        let d = self.daemon.clone();
+        self.on_rt(async move { d.lock().await.set_mac_access(&profile, &mac, &list).await }).await?.map_err(failed)?;
+        self.kick.notify_one();
+        Ok(())
+    }
+
+    async fn get_usage(&self, range: String) -> String {
+        let d = self.daemon.lock().await;
+        serde_json::to_string(&d.usage_report(&range)).unwrap_or_default()
+    }
+
+    async fn reset_usage(&self, #[zbus(header)] hdr: Header<'_>, #[zbus(connection)] conn: &Connection) -> fdo::Result<()> {
+        authorize(conn, &hdr).await?;
+        self.daemon.lock().await.reset_usage();
+        Ok(())
+    }
+
     #[zbus(signal)]
     async fn status_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn hotspot_event(emitter: &SignalEmitter<'_>, event_json: &str) -> zbus::Result<()>;
 }
 
-pub async fn serve(daemon: Arc<Mutex<Daemon>>, status: watch::Receiver<Status>, kick: Arc<Notify>) -> anyhow::Result<Connection> {
+pub async fn serve(
+    daemon: Arc<Mutex<Daemon>>,
+    status: watch::Receiver<Status>,
+    kick: Arc<Notify>,
+    mut events: mpsc::UnboundedReceiver<Event>,
+) -> anyhow::Result<Connection> {
     let api = Api { daemon, rt: tokio::runtime::Handle::current(), status: status.clone(), kick };
     let conn = zbus::connection::Builder::system()?.name(BUS_NAME)?.serve_at(OBJECT_PATH, api)?.build().await?;
     let iface = conn.object_server().interface::<_, Api>(OBJECT_PATH).await?;
+    let ev_iface = iface.clone();
+    tokio::spawn(async move {
+        while let Some(e) = events.recv().await {
+            log::info!("event: {} {}", e.title, e.body);
+            let json = serde_json::to_string(&e).unwrap_or_default();
+            if let Err(err) = Api::hotspot_event(ev_iface.signal_emitter(), &json).await {
+                log::debug!("emitting HotspotEvent: {err}");
+            }
+        }
+    });
     let mut rx = status;
     tokio::spawn(async move {
         while rx.changed().await.is_ok() {

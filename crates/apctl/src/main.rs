@@ -4,9 +4,10 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use apctl_common::{
-    error_text, freq_band, freq_to_channel, normalize_mac, parse, AdblockConfig, AdblockStatus, Band, ConflictPolicy,
-    DaemonProxyBlocking, DnsRecord, DomainCheck, FilterList, Interfaces, ListKind, MetricsReport, Profile, QueryStatus, Reservation,
-    RouteMode, Security, SecurityStrength, SessionState, SessionStatus, Sharing, Status,
+    error_text, freq_band, freq_to_channel, normalize_mac, now_unix, parse, AdblockConfig, AdblockStatus, Band, ConflictPolicy,
+    DaemonProxyBlocking, DeviceRule, DnsRecord, DomainCheck, Event, FilterList, Interfaces, ListKind, MetricsReport, Profile,
+    QueryStatus, Reservation, RouteMode, Security, SecurityStrength, SessionState, SessionStatus, Sharing, Status,
+    UsageReport,
 };
 use clap::{Args, Parser, Subcommand};
 use ipnet::Ipv4Net;
@@ -18,6 +19,8 @@ struct Cli {
     cmd: Cmd,
 }
 
+// Parsed once at startup; boxing the large profile options would only add noise.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Show hotspots, clients and routing state
@@ -73,6 +76,53 @@ enum Cmd {
         #[arg(long)]
         cancel: bool,
     },
+    /// Pause, route, limit, block or allow a single device (by MAC address)
+    Device {
+        profile: String,
+        mac: String,
+        #[command(subcommand)]
+        action: DeviceCmd,
+    },
+    /// Data used per hotspot and device
+    Usage {
+        /// Only this hotspot
+        profile: Option<String>,
+        /// 24h, 7d or 30d
+        #[arg(long, default_value = "24h")]
+        range: String,
+        /// Forget all recorded usage
+        #[arg(long)]
+        reset: bool,
+    },
+    /// Print hotspot events (devices joining and leaving, status changes) as they happen
+    Events,
+}
+
+#[derive(Subcommand)]
+enum DeviceCmd {
+    /// Cut its internet: for a while (--for 30m, 2h), until a time (--until 22:00) or until resumed
+    Pause {
+        #[arg(long = "for", conflicts_with = "until")]
+        duration: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+    },
+    Resume,
+    /// Route this device differently from the hotspot: local, uplink, vpn or default
+    Route { mode: String },
+    /// Cap its speed, e.g. --down 5M --up 1M (k, M or plain kbit/s; 0 removes a cap)
+    Limit {
+        #[arg(long)]
+        down: Option<String>,
+        #[arg(long)]
+        up: Option<String>,
+    },
+    /// Keep it off the hotspot (disconnects it now)
+    Block,
+    /// Put it on the allowed list (used with --allow-only)
+    Allow,
+    /// Take it off the blocked and allowed lists
+    Forget,
 }
 
 #[derive(Subcommand)]
@@ -230,7 +280,7 @@ struct ProfileOpts {
     on_conflict: Option<ConflictPolicy>,
     #[arg(long)]
     route: Option<RouteMode>,
-    /// VPN interface used by --route vpn
+    /// VPN interface used by --route vpn: WireGuard, OpenVPN (tun0), Tailscale (tailscale0), ... (see apctl ifaces)
     #[arg(long)]
     vpn: Option<String>,
     /// Gateway address and prefix, e.g. 10.77.0.1/24 ("auto" to reassign)
@@ -261,6 +311,12 @@ struct ProfileOpts {
     /// While routing via the VPN, use the VPN's DNS servers and domains like this computer does
     #[arg(long)]
     vpn_dns: Option<bool>,
+    /// Repeat this computer's UDP broadcasts on the hotspot for LAN discovery in apps and games
+    #[arg(long)]
+    host_discovery: Option<bool>,
+    /// Let devices reach services on this computer; false leaves only DHCP, DNS and ping
+    #[arg(long)]
+    host_access: Option<bool>,
     #[arg(long)]
     adblock: Option<bool>,
     /// Turn off after this many minutes without clients (0 = never)
@@ -272,6 +328,119 @@ struct ProfileOpts {
     /// Use a whole separate adapter as the AP (with --iface auto to pick one)
     #[arg(long)]
     dedicated: Option<bool>,
+    /// Only devices on the allowed list may join (see apctl device ... allow)
+    #[arg(long)]
+    allow_only: Option<bool>,
+    /// Speed cap for the whole hotspot, e.g. 20M (0 = none)
+    #[arg(long)]
+    limit_down: Option<String>,
+    #[arg(long)]
+    limit_up: Option<String>,
+    /// Devices can find and use printers, TVs and other devices on this computer's network
+    #[arg(long)]
+    home_network: Option<bool>,
+    /// Join the hotspot to an existing bridge (use with --bridge)
+    #[arg(long)]
+    bridged: Option<bool>,
+    /// Bridge for --bridged, e.g. br0
+    #[arg(long)]
+    bridge: Option<String>,
+}
+
+/// "5M", "500k", "800" (kbit/s); 0 or "none" removes the cap.
+fn parse_rate(s: &str) -> Res<Option<u32>> {
+    let t = s.trim().to_ascii_lowercase();
+    if t == "0" || t == "none" || t == "off" {
+        return Ok(None);
+    }
+    let (num, mult) = match t.strip_suffix(['m', 'M']).or_else(|| t.strip_suffix("mbit")) {
+        Some(n) => (n, 1000.0),
+        None => (t.strip_suffix('k').or_else(|| t.strip_suffix("kbit")).unwrap_or(&t), 1.0),
+    };
+    let v: f64 = num.trim().parse().map_err(|_| format!("invalid speed '{s}' (examples: 5M, 500k)"))?;
+    Ok(Some((v * mult).round() as u32))
+}
+
+fn fmt_rate(kbit: u32) -> String {
+    if kbit >= 1000 && kbit.is_multiple_of(100) {
+        format!("{} Mbit/s", kbit as f64 / 1000.0)
+    } else {
+        format!("{kbit} kbit/s")
+    }
+}
+
+fn fmt_bytes(b: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1000.0 && i < UNITS.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+/// "30m", "2h", "1h30m" or "45" (minutes).
+fn parse_duration(s: &str) -> Res<u64> {
+    let mut total = 0u64;
+    let mut num = String::new();
+    for c in s.trim().chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+            continue;
+        }
+        let n: u64 = num.parse().map_err(|_| format!("invalid duration '{s}' (examples: 30m, 2h)"))?;
+        total += n * match c {
+            'h' => 3600,
+            'm' => 60,
+            's' => 1,
+            'd' => 86400,
+            _ => return Err(format!("invalid duration '{s}' (examples: 30m, 2h)")),
+        };
+        num.clear();
+    }
+    if !num.is_empty() {
+        total += num.parse::<u64>().map_err(|_| format!("invalid duration '{s}'"))? * 60;
+    }
+    if total == 0 {
+        return Err(format!("invalid duration '{s}'"));
+    }
+    Ok(total)
+}
+
+/// Next occurrence of a local wall-clock time "HH:MM".
+fn parse_until(s: &str) -> Res<u64> {
+    let (h, m) = s.split_once(':').ok_or_else(|| format!("invalid time '{s}' (use HH:MM)"))?;
+    let (h, m): (u64, u64) = (h.parse().map_err(|_| "invalid hour")?, m.parse().map_err(|_| "invalid minute")?);
+    if h > 23 || m > 59 {
+        return Err(format!("invalid time '{s}'"));
+    }
+    Ok(apctl_common::next_local_time(now_unix(), h, m))
+}
+
+fn fmt_rule(r: &DeviceRule) -> Vec<String> {
+    let mut v = Vec::new();
+    let now = now_unix();
+    if r.paused(now) {
+        v.push(match r.paused_until {
+            Some(0) | None => "PAUSED".to_string(),
+            Some(t) => format!("PAUSED for {}", fmt_duration(t - now)),
+        });
+    }
+    if let Some(route) = r.route {
+        v.push(format!("route {route}"));
+    }
+    if let Some(k) = r.limit.down_kbit {
+        v.push(format!("down ≤ {}", fmt_rate(k)));
+    }
+    if let Some(k) = r.limit.up_kbit {
+        v.push(format!("up ≤ {}", fmt_rate(k)));
+    }
+    v
 }
 
 type Res<T> = Result<T, String>;
@@ -371,6 +540,12 @@ impl ProfileOpts {
         if let Some(v) = self.vpn_dns {
             p.vpn_dns = v;
         }
+        if let Some(v) = self.host_discovery {
+            p.host_broadcasts = v;
+        }
+        if let Some(v) = self.host_access {
+            p.host_access = v;
+        }
         if let Some(v) = self.adblock {
             p.adblock = v;
         }
@@ -382,6 +557,24 @@ impl ProfileOpts {
         }
         if let Some(v) = self.dedicated {
             p.dedicated = v;
+        }
+        if let Some(v) = self.allow_only {
+            p.mac_allow_only = v;
+        }
+        if let Some(v) = &self.limit_down {
+            p.limit.down_kbit = parse_rate(v)?;
+        }
+        if let Some(v) = &self.limit_up {
+            p.limit.up_kbit = parse_rate(v)?;
+        }
+        if let Some(v) = self.home_network {
+            p.home_network = v;
+        }
+        if let Some(v) = self.bridge {
+            p.bridge = v;
+        }
+        if let Some(v) = self.bridged {
+            p.bridged = v;
         }
         Ok(())
     }
@@ -416,7 +609,12 @@ fn state_str(s: SessionState) -> &'static str {
 
 fn route_str(s: &SessionStatus) -> String {
     match s.route {
-        RouteMode::Vpn => format!("vpn via {} ({})", s.vpn_iface, if s.vpn_up { "up" } else { "DOWN, clients offline" }),
+        RouteMode::Vpn => format!(
+            "vpn via {}{} ({})",
+            s.vpn_iface,
+            s.vpn_provider.as_ref().map(|p| format!(" {p}")).unwrap_or_default(),
+            if s.vpn_up { "up" } else { "DOWN, clients offline" }
+        ),
         RouteMode::Uplink => "uplink (bypasses VPN)".into(),
         RouteMode::Local => "local only (no internet)".into(),
     }
@@ -432,12 +630,18 @@ fn print_clients(s: &SessionStatus) {
         if let Some(src) = c.name_source.as_deref().filter(|s| *s != "reserved") {
             notes.push(format!("name via {src}"));
         }
+        if c.new_device {
+            notes.push("new".into());
+        }
+        notes.extend(c.rule.as_ref().map(fmt_rule).unwrap_or_default());
         println!(
-            "      {}  {:<15}  {:<28}  {:<6} {}",
+            "      {}  {:<15}  {:<28}  {:<6} ↓{} ↑{}  {}",
             c.mac,
             c.ip.map(|i| i.to_string()).unwrap_or_else(|| "-".into()),
             name.as_deref().unwrap_or("-"),
             c.connected_secs.map(fmt_duration).unwrap_or_default(),
+            fmt_bytes(c.down_bytes),
+            fmt_bytes(c.up_bytes),
             notes.join(", ")
         );
     }
@@ -493,7 +697,27 @@ fn print_status(st: &Status) {
         if let Some(m) = &s.message {
             println!("    {m}");
         }
-        println!("    route: {}", route_str(s));
+        if s.bridged {
+            println!("    bridged: devices are on the bridged network; routing, DNS and ad blocking are its router's job");
+        } else {
+            println!("    route: {}{}", route_str(s), if s.home_network { ", home network shared" } else { "" });
+        }
+        if !s.limit.is_none() {
+            let d = s.limit.down_kbit.map(fmt_rate).unwrap_or_else(|| "unlimited".into());
+            let u = s.limit.up_kbit.map(fmt_rate).unwrap_or_else(|| "unlimited".into());
+            println!("    speed cap: down {d}, up {u}");
+        }
+        if s.mac_allow_only || !s.blocked_macs.is_empty() {
+            println!(
+                "    MAC filter: {}{}",
+                if s.mac_allow_only { "allowed devices only" } else { "open" },
+                if s.blocked_macs.is_empty() { String::new() } else { format!(", {} blocked", s.blocked_macs.len()) }
+            );
+        }
+        println!("    data today: ↓{} ↑{}", fmt_bytes(s.down_today), fmt_bytes(s.up_today));
+        if let Some(n) = &s.vpn_note {
+            println!("    VPN: {n}");
+        }
         if let Some(d) = &s.vpn_dns {
             println!("    DNS via VPN: {d}");
         }
@@ -631,8 +855,34 @@ fn run(cli: Cli) -> Res<()> {
                 println!("  {:<10} {:<6} {:<17} {word} {why}", w.name, w.phy, link);
             }
             println!("VPN / tunnel:");
-            for v in &ifs.vpn {
-                println!("  {v}");
+            if ifs.vpns.is_empty() {
+                for v in &ifs.vpn {
+                    println!("  {v}");
+                }
+            }
+            for v in &ifs.vpns {
+                let carries = if !v.up {
+                    "not connected".to_string()
+                } else if v.full_tunnel {
+                    "all traffic".to_string()
+                } else {
+                    format!("only {}", v.networks.join(", "))
+                };
+                println!("  {:<14} {:<24} {carries}", v.name, v.provider);
+                if let Some(n) = v.note.as_ref().filter(|_| v.up) {
+                    println!("  {:<14} {n}", "");
+                }
+            }
+            println!("Wired:");
+            for w in &ifs.wired {
+                println!("  {w}");
+            }
+            println!("Bridges (for bridged hotspots):");
+            if ifs.bridges.is_empty() {
+                println!("  none");
+            }
+            for b in &ifs.bridges {
+                println!("  {:<10} ports: {}", b.name, if b.ports.is_empty() { "none".into() } else { b.ports.join(", ") });
             }
         }
         Cmd::Watch => {
@@ -641,6 +891,88 @@ fn run(cli: Cli) -> Res<()> {
             for _ in signals {
                 println!("\n----");
                 print_status(&status(&p)?);
+            }
+        }
+        Cmd::Events => {
+            let signals = call(p.receive_hotspot_event())?;
+            for sig in signals {
+                let Ok(args) = sig.args() else { continue };
+                let Ok(e) = parse::<Event>(args.event_json()) else { continue };
+                let t = std::process::Command::new("date").arg("+%H:%M:%S").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+                println!("{} [{}] {}: {}", t.unwrap_or_default(), e.kind.as_str(), e.title, e.body);
+            }
+        }
+        Cmd::Device { profile, mac, action } => {
+            let mac = normalize_mac(&mac).ok_or_else(|| format!("invalid MAC address '{mac}'"))?;
+            let pr: Profile = parse(&call(p.get_profile(&profile))?)?;
+            let mut rule = pr.device(&mac).cloned().unwrap_or(DeviceRule { mac: mac.clone(), ..Default::default() });
+            let list = |l: &str| -> Res<()> { call(p.set_mac_access(&profile, &mac, l)) };
+            match action {
+                DeviceCmd::Block => {
+                    list("blocked")?;
+                    println!("{mac} is blocked from '{profile}'");
+                    return Ok(());
+                }
+                DeviceCmd::Allow => {
+                    list("allowed")?;
+                    println!("{mac} is on the allowed list of '{profile}'{}", if pr.mac_allow_only { "" } else { " (takes effect with --allow-only true)" });
+                    return Ok(());
+                }
+                DeviceCmd::Forget => {
+                    list("none")?;
+                    println!("{mac} is on neither list of '{profile}'");
+                    return Ok(());
+                }
+                DeviceCmd::Pause { duration, until } => {
+                    rule.paused_until = Some(match (duration, until) {
+                        (Some(d), _) => now_unix() + parse_duration(&d)?,
+                        (_, Some(u)) => parse_until(&u)?,
+                        _ => 0,
+                    });
+                }
+                DeviceCmd::Resume => rule.paused_until = None,
+                DeviceCmd::Route { mode } => {
+                    rule.route = match mode.as_str() {
+                        "default" | "hotspot" => None,
+                        m => Some(m.parse().map_err(|_| format!("route must be local, uplink, vpn or default, not '{m}'"))?),
+                    };
+                }
+                DeviceCmd::Limit { down, up } => {
+                    if down.is_none() && up.is_none() {
+                        return Err("give --down and/or --up, e.g. --down 5M".into());
+                    }
+                    if let Some(d) = down {
+                        rule.limit.down_kbit = parse_rate(&d)?;
+                    }
+                    if let Some(u) = up {
+                        rule.limit.up_kbit = parse_rate(&u)?;
+                    }
+                }
+            }
+            call(p.set_device(&profile, &serde_json::to_string(&rule).map_err(|e| e.to_string())?))?;
+            let desc = fmt_rule(&rule);
+            println!("{mac} on '{profile}': {}", if desc.is_empty() { "no special settings".into() } else { desc.join(", ") });
+        }
+        Cmd::Usage { profile, range, reset } => {
+            if reset {
+                call(p.reset_usage())?;
+                println!("usage data cleared");
+                return Ok(());
+            }
+            if !matches!(range.as_str(), "24h" | "7d" | "30d") {
+                return Err("range must be 24h, 7d or 30d".into());
+            }
+            let r: UsageReport = parse(&call(p.get_usage(&range))?)?;
+            let mut any = false;
+            for h in r.hotspots.iter().filter(|h| profile.as_ref().is_none_or(|n| *n == h.profile)) {
+                any = true;
+                println!("{}  ↓{} ↑{}  (last {range})", h.profile, fmt_bytes(h.down), fmt_bytes(h.up));
+                for d in &h.devices {
+                    println!("    {}  {:<24}  ↓{:<9} ↑{}", d.mac, d.name.as_deref().unwrap_or("-"), fmt_bytes(d.down), fmt_bytes(d.up));
+                }
+            }
+            if !any {
+                println!("no data yet");
             }
         }
         Cmd::Profile(cmd) => match cmd {
